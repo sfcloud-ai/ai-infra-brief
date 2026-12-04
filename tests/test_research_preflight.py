@@ -87,6 +87,19 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             self.verify(self.snapshot)
         self.assertNotIn("sensitive-evidence-fixture", str(raised.exception))
 
+    def test_failed_discovery_binds_attempt_and_empty_failure_is_rejected(self):
+        query = self.snapshot["discovery"]["queries"][0]
+        source = next(item for item in self.snapshot["sources"] if item["id"] == query["source_id"])
+        source.update(status="timeout", content_sha256=None, error="Provider timeout")
+        source["attempt_records"][query["attempt"] - 1].update(status="timeout", error="Provider timeout")
+        next(row for row in self.source_rows if row["url"] == source["url"]).update(status="timeout", body_sha256=None)
+        query.update(response_sha256=None, results=[])
+        self.snapshot["checks"][query["family"]].update(status="failed", failure_kind="transport", reason="Provider timeout")
+        self.assertEqual(self.verify(self.snapshot, for_editor=True)["preflight"], "snapshot")
+        self.snapshot["checks"][query["family"]]["source_ids"] = []
+        with self.assertRaisesRegex(BriefError, "failed coverage has no matching executed attempt"):
+            self.verify(self.snapshot, for_editor=True)
+
     def test_first_edition_event_key_matches_reports_archive_contract(self):
         key = "arxiv-2612.06289v1-suga"
         self.snapshot["candidates"]["items"] = [dict(self.candidate, event_key=key)]

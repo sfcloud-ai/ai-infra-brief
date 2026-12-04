@@ -110,18 +110,36 @@ def preflight_research(input_path, *, payload=None, result=None, findings=None, 
                  "Research snapshot contains evidence outside its frozen input")
     _require(not any(attempts.values()), "Research snapshot omits a frozen source attempt")
     queries = snapshot["discovery"]["queries"]
-    _require(all(query["source_id"] in retained
-                 and (retained[query["source_id"]]["url"], query["response_sha256"], "ok") in known
-                 for query in queries), "Discovery query has no retained response")
+    current = {}
+    used_attempts = set()
+    for query in queries:
+        source = retained.get(query["source_id"])
+        identity = (query["source_id"], query["attempt"])
+        _require(source and identity not in used_attempts
+                 and 1 <= query["attempt"] <= len(source["attempt_records"]),
+                 "Discovery query has no distinct retained attempt")
+        used_attempts.add(identity)
+        status = source["attempt_records"][query["attempt"] - 1]["status"]
+        fingerprint = query["response_sha256"]
+        if status == "not_dispatched":
+            _require(fingerprint is None and not query["results"], "Undispatched discovery retained a response")
+            continue
+        _require((source["url"], fingerprint, status) in known and (status != "ok" or fingerprint is not None),
+                 "Discovery query has no retained response")
+        if query["mode"] == "current":
+            current.setdefault(query["family"], set()).add(source["id"])
     for key, check in snapshot["checks"].items():
         _require(all(source_id in retained for source_id in check["source_ids"]),
                  "Research coverage links an absent source")
+        matching = [retained[ref] for ref in check["source_ids"]
+                    if (ref in current.get(key, ()) if key in CHECKS
+                        else source_matches(key, retained[ref]["url"]))]
         if check["status"] in ("checked", "no_qualifying_items"):
-            matched = (any(q["family"] == key and q["source_id"] in check["source_ids"] for q in queries)
-                       if key in CHECKS else
-                       any(executed_source_status(retained[ref]) == "ok" and source_matches(key, retained[ref]["url"])
-                           for ref in check["source_ids"]))
-            _require(matched, f"Research coverage has no matching successful evidence: {key}")
+            _require(any(executed_source_status(source) == "ok" for source in matching),
+                     f"Research coverage has no matching successful evidence: {key}")
+        elif check["status"] == "failed":
+            _require(any(executed_source_status(source) in ("ok", "failed", "timeout") for source in matching),
+                     f"Research failed coverage has no matching executed attempt: {key}")
     unattempted = [key for key, value in snapshot["checks"].items() if value["status"] == "not_checked"]
     _require(not for_editor or not unattempted, "First-edition Editor preflight has unattempted checks: " + ", ".join(unattempted))
     return {**receipt, "preflight": "snapshot", "result_sha256": result_hash, "findings_sha256": findings_hash,
