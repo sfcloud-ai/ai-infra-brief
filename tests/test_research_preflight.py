@@ -7,6 +7,7 @@ import unittest
 
 from ai_brief.research_preflight import preflight_research
 from ai_brief.storage import BriefError
+from ai_brief.source_identity import source_identity
 from tests import test_community_discovery
 
 REQUEST = "morning-20261101-r1"
@@ -38,29 +39,85 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         old, _ = self.write("old.json", {"request_id": REQUEST, "stage": "research", "source_rows": self.source_rows})
         with self.assertRaisesRegex(BriefError, "retain the stage input structure"):
             preflight_research(old)
-        payload, digest = self.write("payload.json", {
-            "request_id": REQUEST, "stage": "research", "sources": self.source_rows,
-        })
-        manifest, _ = self.write("manifest.json", {
-            "request_id": REQUEST, "stage": "research",
-            "schema_version": "model_prepublication_continuation_v1", "payload_sha256": digest,
-        })
-        self.assertEqual(preflight_research(manifest, payload=payload)["preflight"], "input")
+        row = self.source_rows[0]
+        operation = "22222222-2222-4222-8222-222222222222"
+        raw = dict(request_id=REQUEST, operation_id=operation, input_sha256=source_identity(row["url"])["hash"],
+                   url=row["url"], status=row["status"], elapsed_seconds=row["elapsed_seconds"],
+                   content_sha256=row["body_sha256"])
+        result_hash = self.artifact(raw)
+        binding = dict(previous_operation_id="11111111-1111-4111-8111-111111111111",
+                       checkpoint_archive_sha256="a"*64, checkpoint_file_sha256="b"*64,
+                       added_evidence=[dict(operation_id=operation, archive_sha256="c"*64, file_sha256=result_hash)])
+        compact = dict(operation_id=operation, result_sha256=result_hash, body_sha256=row["body_sha256"])
+        original = dict(request_id=REQUEST, stage="research", sources=[compact, *self.source_rows[1:]],
+                        continuation=binding)
+        payload, digest = self.write("payload.json", original)
+        manifest = dict(request_id=REQUEST, stage="research", schema_version="model_prepublication_continuation_v1",
+                        payload_sha256=digest, **binding)
+        path, _ = self.write("manifest.json", manifest)
+        self.assertEqual(preflight_research(path, payload=payload, source_artifacts=self.root)["preflight"], "input")
+        findings, result = self.result_files(self.snapshot, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(preflight_research(path, payload=payload, source_artifacts=self.root,
+                                            findings=findings, result=result)["preflight"], "snapshot")
+        _, bad_digest = self.write("payload-bad.json", {**original, "continuation": {}})
+        wrong, _ = self.write("manifest-bad.json", {**manifest, "payload_sha256": bad_digest})
+        with self.assertRaisesRegex(BriefError, "checkpoint and evidence binding"):
+            preflight_research(wrong, payload=self.root/"payload-bad.json", source_artifacts=self.root)
+        manifest = path
         payload.write_bytes(payload.read_bytes() + b" ")
         with self.assertRaisesRegex(BriefError, "fingerprint mismatch"):
             preflight_research(manifest, payload=payload)
+
+    def artifact(self, value):
+        raw = json.dumps(value).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        (self.root / (digest + ".json")).write_bytes(raw)
+        return digest
+
+    def test_nested_native_inventory_uses_the_original_settlement(self):
+        rows = []
+        for i, source in enumerate(self.source_rows, 1):
+            operation = f"22222222-2222-4222-8222-{i:012d}"
+            body = {"sha256": source["body_sha256"], "bytes": 123}
+            item = dict(request_id=REQUEST, operation_id=operation, url=source["url"],
+                        input_sha256=source_identity(source["url"])["hash"], status=source["status"],
+                        elapsed_seconds=source["elapsed_seconds"])
+            raw = dict(item, transport="node_https_v1", content_sha256=body["sha256"],
+                       artifacts={"response.body.bin": body})
+            result_hash = self.artifact(raw)
+            original = dict(request_id=REQUEST, command_id=operation, action="settle",
+                            args=dict(operation_id=operation, outcome="acknowledged", elapsed_seconds=item["elapsed_seconds"],
+                                      file_sha256=result_hash, archive_sha256="c"*64))
+            command_hash = self.artifact(original)
+            del item["request_id"]
+            rows.append(dict(item, raw_result=dict(sha256=result_hash, bytes=len(json.dumps(raw).encode())),
+                             artifacts=raw["artifacts"], settlement=dict(result_sha256=result_hash,
+                             archive_sha256="c"*64, original_command=dict(sha256=command_hash,
+                             bytes=len(json.dumps(original).encode())))))
+        frozen, digest = self.write("nested.json", dict(request_id=REQUEST, stage="research", sources=rows))
+        findings, result = self.result_files(self.snapshot, digest)
+        self.assertEqual(preflight_research(frozen, source_artifacts=self.root, result=result,
+                                            findings=findings)["preflight"], "snapshot")
+        record = self.root / (rows[0]["raw_result"]["sha256"] + ".json")
+        record.write_bytes(record.read_bytes() + b" ")
+        with self.assertRaisesRegex(BriefError, "artifact fingerprint mismatch"):
+            preflight_research(frozen, source_artifacts=self.root)
 
     def verify(self, snapshot, for_editor=False):
         frozen, digest = self.write("frozen.json", {
             "request_id": REQUEST, "stage": "research", "sources": self.source_rows,
         })
+        findings, result = self.result_files(snapshot, digest)
+        return preflight_research(frozen, result=result, findings=findings, for_editor=for_editor)
+
+    def result_files(self, snapshot, digest):
         findings, output = self.write("findings.json", dict(snapshot, request_id=REQUEST, input_sha256=digest))
         result, _ = self.write("stage-result.json", {
             "stage": "research", "request_id": REQUEST, "stage_status": "partial",
             "input_sha256": digest, "output_sha256": output,
             "outputs": [{"name": "findings.json", "sha256": output}],
         })
-        return preflight_research(frozen, result=result, findings=findings, for_editor=for_editor)
+        return findings, result
 
     def test_archive_snapshot_requires_actual_attempt_records_and_discovery(self):
         old = deepcopy(self.snapshot)

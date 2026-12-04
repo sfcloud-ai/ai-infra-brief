@@ -1,9 +1,10 @@
 from base64 import b64encode
+from datetime import datetime
 from hashlib import sha256
 import json
 import unittest
 
-from ai_brief.editor_review_binding import bind_editor_review, _validate_publication_bundle
+from ai_brief.editor_review_binding import bind_editor_review, _validate_operation_clock, _validate_publication_bundle
 
 
 def encode(value):
@@ -40,6 +41,21 @@ class EditorReviewBindingTests(unittest.TestCase):
                 "signoff_bytes": encode(self.signoff), "bundle": self.bundle, "draft": self.draft,
                 "files": self.files}
         return bind_editor_review(**(args | changes))
+
+    def test_editor_charge_uses_original_start_and_measured_interval(self):
+        grant = self.grant | {"reserved_seconds": 900}
+        start = grant | {"stage": "editor", "start_monotonic_ns": "1000000000"}
+        result = {"start_monotonic_ns": start["start_monotonic_ns"], "end_monotonic_ns": "701000000000"}
+        started = datetime.fromisoformat(grant["started_at"])
+        finished = datetime.fromisoformat("2026-12-04T07:11:40.003+08:00")
+        _validate_operation_clock(grant, start, result, started, finished, 700)
+        with self.assertRaisesRegex(ValueError, "operation clock"):
+            _validate_operation_clock(grant, start, result, started, finished, 1)
+        with self.assertRaisesRegex(ValueError, "stage start"):
+            _validate_operation_clock(grant, start | {"epoch": 3}, result, started, finished, 700)
+        short = result | {"end_monotonic_ns": "2000000000"}
+        with self.assertRaisesRegex(ValueError, "operation clock"):
+            _validate_operation_clock(grant, start, short, started, finished, 1)
 
     def test_exact_approved_revision(self):
         self.assertEqual(self.bind(), meta(encode(self.signoff))["sha256"])

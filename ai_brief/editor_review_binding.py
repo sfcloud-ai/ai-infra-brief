@@ -67,8 +67,28 @@ def bind_editor_review(grant, review_request_bytes, signoff_bytes, bundle, draft
     return sha256(signoff_bytes).hexdigest()
 
 
+def _validate_operation_clock(grant, start_record, result, started, finished, elapsed):
+    _require(isinstance(start_record, dict) and start_record.get("stage") == "editor"
+             and all(key in start_record and start_record[key] == grant[key]
+                     for key in ("request_id", "operation_id", "input_sha256", "epoch", "grant_revision",
+                                 "grant_command_id", "started_at", "reserved_seconds")),
+             "Editor timing does not match the original stage start")
+    start_ns = start_record.get("start_monotonic_ns")
+    end_ns = result.get("end_monotonic_ns")
+    _require(isinstance(start_ns, str) and re.fullmatch(r"[0-9]{1,20}", start_ns)
+             and isinstance(end_ns, str) and re.fullmatch(r"[0-9]{1,20}", end_ns)
+             and result.get("start_monotonic_ns") == start_ns,
+             "Editor timing requires the original monotonic start and finish")
+    measured = (int(end_ns) - int(start_ns)) / 1_000_000_000
+    # Monotonic time determines the charge. Wall timestamps independently
+    # bound the interval and allow for subsecond recording and clock drift.
+    _require(measured > 0 and abs(elapsed - measured) <= 1e-6
+             and abs((finished - started).total_seconds() - measured) <= 1,
+             "Editor elapsed time differs from the original operation clock")
+
+
 def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, stage_result,
-                        *, command_id, previous_sha256):
+                        *, stage_start, command_id, previous_sha256):
     """将本地编辑结果打包，供现有的 T4 归档和结算流程使用。
 
     此函数不派发、不结算、不签署，也不授予发布许可。
@@ -93,6 +113,7 @@ def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, st
              and type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 < elapsed <= reserved
              and result["reserved_seconds"] == reserved,
              "stage result is outside the original Editor budget")
+    _validate_operation_clock(grant, json.loads(stage_start), result, start, finish, elapsed)
     _require(result["bundle_sha256"] == _digest(bundle)[0]
              and result["draft_sha256"] == result["output_sha256"] == _digest(draft)[0]
              and _descriptor(result["independent_fact_check"]) == (signoff_hash, len(signoff)),
@@ -106,7 +127,7 @@ def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, st
     report_date = "-".join(request.groups())
     _require(result["report_date"] == report_date, "Editor report date differs")
     prefix = f"editor/{result['operation_id']}/"
-    entries = {"stage-result.json": stage_result, "editor-review-request.json": review_request,
+    entries = {"stage-start.json": stage_start, "stage-result.json": stage_result, "editor-review-request.json": review_request,
                "checks/independent-fact-review.json": signoff, "draft.json": draft, "ai-brief-bundle.json": bundle}
     _validate_publication_bundle(bundle, draft, files, report_date, result["request_id"])
     # Publisher 可从不可变报告包恢复成员的原始字节。
@@ -198,7 +219,8 @@ def main(argv=None):
             total += len(raw)
         archive, receipt = seal_editor_archive(
             grant, review_request, signoff, read(base / "ai-brief-bundle.json"), read(base / "draft.json"),
-            files, read(base / "stage-result.json"), command_id=a.archive_command_id,
+            files, read(base / "stage-result.json"), stage_start=read(base / "stage-start.json", 32768),
+            command_id=a.archive_command_id,
             previous_sha256=None if a.previous_sha256 == "head-none" else a.previous_sha256,
         )
         with NamedTemporaryFile(mode="wb", dir=a.archive.parent, delete=False) as candidate:

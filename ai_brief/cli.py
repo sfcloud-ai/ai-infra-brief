@@ -36,6 +36,7 @@ def main(argv=None):
     preflight = commands.add_parser("preflight-research", help="Validate frozen Research input and optional private stage output")
     preflight.add_argument("input", type=Path)
     preflight.add_argument("--payload", type=Path)
+    preflight.add_argument("--source-artifacts", type=Path, help="Folder of original source result and settle command files named by SHA-256")
     preflight.add_argument("--result", type=Path)
     preflight.add_argument("--findings", type=Path)
     preflight.add_argument("--for-editor", action="store_true", help="Require attempted coverage before first-edition editing")
@@ -56,7 +57,7 @@ def main(argv=None):
                                     historical_unpinned=args.historical_unpinned)
         elif args.command == "preflight-research":
             result = preflight_research(args.input, payload=args.payload, result=args.result, findings=args.findings,
-                                        for_editor=args.for_editor)
+                                        for_editor=args.for_editor, source_artifacts=args.source_artifacts)
         elif args.command == "source-followup":
             result = source_followup(args.ledger, args.operations, args.since)
         else:

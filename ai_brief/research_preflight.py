@@ -2,6 +2,7 @@
 
 from collections import Counter
 import hashlib
+import math
 import re
 
 from jsonschema import Draft202012Validator
@@ -10,8 +11,9 @@ from .contracts import RESOURCE_ROOT, validate, validate_schema
 from .coverage import source_matches
 from .discovery import CHECKS, CONTRACT, executed_source_status
 from .research_audit import MAX_PACKAGE_BYTES, _json, _require, _validate_attempt_aggregate
-from .research_continuation import validate_stage_input
-from .storage import read_json
+from .research_continuation import SHA, UUID, settled_research_input, validate_stage_input
+from .source_identity import source_identity
+from .storage import BriefError, read_json
 
 FIELDS = ("sources", "checks", "discovery")
 DIRECT_INPUT_MAX_BYTES = 512 * 1024
@@ -60,19 +62,84 @@ def _validate_snapshot(snapshot):
 
 
 
-def preflight_research(input_path, *, payload=None, result=None, findings=None, for_editor=False):
+def _source_artifact(directory, digest):
+    _require(directory is not None and isinstance(digest, str) and SHA.fullmatch(digest),
+             "Research needs its frozen source evidence directory and digest")
+    with (directory / (digest + ".json")).open("rb") as stream:
+        raw = stream.read(MAX_PACKAGE_BYTES + 1)
+    _require(0 < len(raw) <= MAX_PACKAGE_BYTES and hashlib.sha256(raw).hexdigest() == digest,
+             "Frozen research source artifact fingerprint mismatch")
+    return raw
+
+
+def _continuation_payload(document, payload):
+    _require(payload is not None, "Continuation requires its frozen payload")
+    digest, staged = _read(payload, "research payload", DIRECT_INPUT_MAX_BYTES)
+    _require(digest == document.get("payload_sha256"), "Research payload fingerprint mismatch")
+    fields = {"previous_operation_id", "checkpoint_archive_sha256", "checkpoint_file_sha256", "added_evidence"}
+    prior = document.get("previous_operation_id")
+    evidence = document.get("added_evidence")
+    _require(set(document) == fields | {"schema_version", "request_id", "stage", "payload_sha256"}
+             and isinstance(prior, str) and UUID.fullmatch(prior)
+             and all(isinstance(document[k], str) and SHA.fullmatch(document[k])
+                     for k in ("checkpoint_archive_sha256", "checkpoint_file_sha256"))
+             and isinstance(evidence, list) and 1 <= len(evidence) <= 64
+             and all(isinstance(row, dict) and set(row) == {"operation_id", "archive_sha256", "file_sha256"}
+                     and isinstance(row["operation_id"], str) and UUID.fullmatch(row["operation_id"])
+                     and all(isinstance(row[k], str) and SHA.fullmatch(row[k]) for k in ("archive_sha256", "file_sha256"))
+                     for row in evidence)
+             and len({row["operation_id"] for row in evidence}) == len(evidence)
+             and staged.get("continuation") == {k: document[k] for k in fields},
+             "Research continuation checkpoint and evidence binding mismatch")
+    return staged
+
+
+def _project_source_results(document, request, directory):
+    def blob(digest):
+        return _source_artifact(directory, digest)
+
+    projected = settled_research_input(document, request, blob, _require)
+    validate_stage_input(projected, request, "research", _require)
+    sources = []
+    for row in projected["sources"]:
+        if {"url", "status", "elapsed_seconds"} <= row.keys():
+            sources.append(row)
+            continue
+        raw = _json(blob(row.get("result_sha256")), "retained source result")
+        operation = row.get("operation_id")
+        _require(isinstance(raw, dict) and isinstance(operation, str) and UUID.fullmatch(operation)
+                 and raw.get("request_id") == request and raw.get("operation_id") == operation
+                 and raw.get("status") in {"ok", "failed", "timeout"}
+                 and type(raw.get("elapsed_seconds")) in (int, float)
+                 and math.isfinite(raw["elapsed_seconds"]) and raw["elapsed_seconds"] >= 0
+                 and raw.get("content_sha256", raw.get("body_sha256")) == row["body_sha256"]
+                 and all(key not in row or row[key] == raw.get(key) for key in ("url", "status", "elapsed_seconds", "input_sha256")),
+                 "Frozen source operation and result differ")
+        try:
+            canonical = source_identity(raw.get("url"))["hash"]
+        except ValueError as exc:
+            raise BriefError("Frozen source result URL is unsupported") from exc
+        _require(raw.get("input_sha256") == canonical, "Frozen source result identity differs")
+        sources.append({**row, **{key: raw[key] for key in ("url", "status", "elapsed_seconds", "input_sha256")}})
+    return {**projected, "sources": sources}
+
+
+def preflight_research(input_path, *, payload=None, result=None, findings=None, for_editor=False, source_artifacts=None):
     input_hash, document = _read(input_path, "frozen research input", DIRECT_INPUT_MAX_BYTES)
     request = document.get("request_id")
     _require(isinstance(request, str) and re.fullmatch(r"morning-\d{8}-r1", request)
              and document.get("stage") == "research", "Invalid research input identity")
     if document.get("schema_version") == "model_prepublication_continuation_v1":
-        _require(payload is not None, "Continuation requires its frozen payload")
-        payload_hash, staged_input = _read(payload, "research payload", DIRECT_INPUT_MAX_BYTES)
-        _require(payload_hash == document.get("payload_sha256"), "Research payload fingerprint mismatch")
+        staged_input = _continuation_payload(document, payload)
     else:
         _require(payload is None, "Unexpected research payload")
         staged_input = document
-    validate_stage_input(staged_input, request, "research", _require)
+    staged_input = _project_source_results(staged_input, request, source_artifacts)
+    if payload is not None:
+        added = [(row["operation_id"], row["file_sha256"]) for row in document["added_evidence"]]
+        _require(all(sum((row.get("operation_id"), row.get("result_sha256")) == item
+                         for row in staged_input["sources"]) == 1 for item in added),
+                 "Research continuation evidence does not identify a retained source result")
     _require((result is None) == (findings is None), "Research result and findings must be supplied together")
     receipt = {"request_id": request, "input_sha256": input_hash, "stage": "research", "preflight": "input"}
     if result is None:
