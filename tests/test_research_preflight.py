@@ -73,12 +73,13 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
         with self.assertRaisesRegex(BriefError, "changed a retained source operation"):
             preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
-        changed_prior, changed_sha = self.write("changed-prior.json", {**original, "sources": [
-            compact, {**earlier, "elapsed_seconds": True},
-        ]})
-        changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
-        with self.assertRaisesRegex(BriefError, "Frozen source timing must be a nonnegative number"):
-            preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
+        for invalid_elapsed in (True, 10**309):
+            changed_prior, changed_sha = self.write("changed-prior.json", {**original, "sources": [
+                compact, {**earlier, "elapsed_seconds": invalid_elapsed},
+            ]})
+            changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
+            with self.assertRaisesRegex(BriefError, "Frozen source timing must be a nonnegative number"):
+                preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
         equivalent_url = earlier["url"].replace("arxiv.org/", "arxiv.org:443/")
         self.assertNotEqual(equivalent_url, earlier["url"])
         self.assertEqual(source_identity(equivalent_url)["hash"], source_identity(earlier["url"])["hash"])
@@ -117,6 +118,7 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         valid = dict(request_id=REQUEST, operation_id=operation, url="https://example.org:443/source?b=3&a=2",
                      input_sha256=identity, status="ok", elapsed_seconds=1, content_sha256="b"*64)
         for overrides, error in [({}, None), ({"status": []}, "operation and result differ"),
+                                 ({"elapsed_seconds": 10**309}, "operation and result differ"),
                                  ({"content_sha256": None}, "retain the stage input structure")]:
             result = {**valid, **overrides}
             row = dict(operation_id=operation, result_sha256=self.artifact(result),

@@ -2,8 +2,8 @@
 
 from collections import Counter
 import hashlib
-import math
 import re
+from sys import float_info
 
 from jsonschema import Draft202012Validator
 
@@ -94,6 +94,10 @@ def _continuation_payload(document, payload):
     return staged
 
 
+def _source_duration(value):
+    return type(value) in (int, float) and 0 <= value <= float_info.max
+
+
 def _project_source_results(document, request, directory):
     def blob(digest):
         return _source_artifact(directory, digest)
@@ -104,7 +108,7 @@ def _project_source_results(document, request, directory):
     for row in projected["sources"]:
         if "elapsed_seconds" in row:
             elapsed = row["elapsed_seconds"]
-            _require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0,
+            _require(_source_duration(elapsed),
                      "Frozen source timing must be a nonnegative number")
         if "result_sha256" not in row and {"url", "status", "elapsed_seconds"} <= row.keys():
             try:
@@ -120,8 +124,7 @@ def _project_source_results(document, request, directory):
         _require(isinstance(raw, dict) and isinstance(operation, str) and UUID.fullmatch(operation)
                  and raw.get("request_id") == request and raw.get("operation_id") == operation
                  and raw.get("status") in ("ok", "failed", "timeout")
-                 and type(raw.get("elapsed_seconds")) in (int, float)
-                 and math.isfinite(raw["elapsed_seconds"]) and raw["elapsed_seconds"] >= 0
+                 and _source_duration(raw.get("elapsed_seconds"))
                  and raw.get("content_sha256", raw.get("body_sha256")) == row["body_sha256"]
                  and all(key not in row or row[key] == raw.get(key) for key in ("status", "elapsed_seconds", "input_sha256")),
                  "Frozen source operation and result differ")
