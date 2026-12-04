@@ -14,6 +14,7 @@ from .research_continuation import validate_stage_input
 from .storage import read_json
 
 FIELDS = ("sources", "checks", "discovery")
+DIRECT_INPUT_MAX_BYTES = 512 * 1024
 
 # Match the Reports archive event identity contract. Publication filenames
 # keep their own strict slug grammar; no alias rewrites the archived key.
@@ -27,10 +28,10 @@ def _report_event_key(key):
 
 
 
-def _read(path, label):
+def _read(path, label, limit=MAX_PACKAGE_BYTES):
     with path.open("rb") as stream:
-        raw = stream.read(MAX_PACKAGE_BYTES + 1)
-    _require(0 < len(raw) <= MAX_PACKAGE_BYTES, f"Invalid {label} size")
+        raw = stream.read(limit + 1)
+    _require(0 < len(raw) <= limit, f"Invalid {label} size")
     document = _json(raw, label)
     _require(isinstance(document, dict), f"Invalid {label} object")
     return hashlib.sha256(raw).hexdigest(), document
@@ -49,8 +50,9 @@ def _validate_snapshot(snapshot):
             fields = {k: v for k, v in rule["then"].get("properties", {}).items() if k in FIELDS}
             if fields:
                 projection["allOf"].append({"properties": fields})
-    validate_schema("research-snapshot", {key: snapshot[key] for key in FIELDS if key in snapshot}, projection)
-    validate("candidates", snapshot.get("candidates", {}))
+    validate_schema("research-snapshot", {key: snapshot[key] for key in FIELDS if key in snapshot}, projection,
+                    expose_values=False)
+    validate("candidates", snapshot.get("candidates", {}), expose_values=False)
     _require(snapshot["candidates"]["mode"] == "live", "Research candidates must be live")
     for candidate in snapshot["candidates"]["items"]:
         _require(_report_event_key(candidate["event_key"]),
@@ -59,13 +61,13 @@ def _validate_snapshot(snapshot):
 
 
 def preflight_research(input_path, *, payload=None, result=None, findings=None, for_editor=False):
-    input_hash, document = _read(input_path, "frozen research input")
+    input_hash, document = _read(input_path, "frozen research input", DIRECT_INPUT_MAX_BYTES)
     request = document.get("request_id")
     _require(isinstance(request, str) and re.fullmatch(r"morning-\d{8}-r1", request)
              and document.get("stage") == "research", "Invalid research input identity")
     if document.get("schema_version") == "model_prepublication_continuation_v1":
         _require(payload is not None, "Continuation requires its frozen payload")
-        payload_hash, staged_input = _read(payload, "research payload")
+        payload_hash, staged_input = _read(payload, "research payload", DIRECT_INPUT_MAX_BYTES)
         _require(payload_hash == document.get("payload_sha256"), "Research payload fingerprint mismatch")
     else:
         _require(payload is None, "Unexpected research payload")

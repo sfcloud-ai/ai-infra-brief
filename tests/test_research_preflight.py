@@ -77,6 +77,16 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(BriefError, "no retained response"):
             self.verify(old)
 
+    def test_research_preflight_reserves_only_claimable_inputs_and_redacts_values(self):
+        path, _ = self.write("large.json", {"request_id": REQUEST, "stage": "research", "sources": self.source_rows})
+        path.write_bytes(path.read_bytes() + b" " * (512 * 1024))
+        with self.assertRaisesRegex(BriefError, "Invalid frozen research input size"):
+            preflight_research(path)
+        self.snapshot["candidates"]["items"] = {"private": "sensitive-evidence-fixture"}
+        with self.assertRaisesRegex(BriefError, "candidates schema") as raised:
+            self.verify(self.snapshot)
+        self.assertNotIn("sensitive-evidence-fixture", str(raised.exception))
+
     def test_first_edition_event_key_matches_reports_archive_contract(self):
         key = "arxiv-2612.06289v1-suga"
         self.snapshot["candidates"]["items"] = [dict(self.candidate, event_key=key)]

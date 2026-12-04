@@ -72,7 +72,8 @@ class PublicationBundleTests(unittest.TestCase):
             members = [{"path": path, "sha256": meta(raw)["sha256"], "base64": b64encode(raw).decode()}
                        for path, raw in files.items()]
             bundle = encode({"schema_version": "1.0", "request_id": request,
-                             "repository": "sfcloud-ai/ai-infra-reports", "files": members})
+                             "repository": "sfcloud-ai/ai-infra-reports", "files": members,
+                             "expected_base_sha": "a" * 40, "prompt_commit_sha": "b" * 40})
         _validate_publication_bundle(bundle, draft, files, date, request)
 
     def test_stable_and_legacy_r1_layouts(self):
@@ -91,6 +92,9 @@ class PublicationBundleTests(unittest.TestCase):
         for root in (b"null", b"[]"):
             with self.assertRaisesRegex(ValueError, "identity"):
                 self.check({}, bundle=root)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.check({}, bundle=encode({"schema_version": "1.0", "request_id": "morning-20261204-r1",
+                                          "repository": "sfcloud-ai/ai-infra-reports", "files": [{}]}))
 
 
 if __name__ == "__main__":

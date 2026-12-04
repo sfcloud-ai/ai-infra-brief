@@ -135,6 +135,8 @@ def _validate_publication_bundle(bundle, draft, files, report_date, request_id):
     package = json.loads(bundle)
     _require(isinstance(package, dict) and package.get("schema_version") == "1.0" and package.get("request_id") == request_id
              and package.get("repository") == "sfcloud-ai/ai-infra-reports"
+             and all(isinstance(package.get(key), str) and re.fullmatch(r"[0-9a-f]{40}", package[key])
+                     for key in ("expected_base_sha", "prompt_commit_sha"))
              and isinstance(package.get("files"), list) and 0 < len(package["files"]) <= 64,
              "publication bundle identity differs")
     members, member_bytes, directories = {}, 0, set()

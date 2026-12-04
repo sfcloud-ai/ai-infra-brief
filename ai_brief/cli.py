@@ -4,7 +4,6 @@ from pathlib import Path
 import sys
 
 from .contracts import RESOURCE_ROOT
-from .pipeline import TZ, run, simulate_delivery
 from .storage import BriefError, json_text
 from .research_audit import validate_audit
 from .research_preflight import preflight_research
@@ -23,7 +22,7 @@ def main(argv=None):
     generate.add_argument("--allow-backfill", action="store_true", help="Explicit single-date mock replay only")
     generate.add_argument("--adapter", default="mock", help="Only mock is connected; live fails closed")
     deliver = commands.add_parser("simulate-delivery", help="Write one LOCAL mock receipt, never an external message")
-    deliver.add_argument("--date", default=datetime.now(TZ).date().isoformat())
+    deliver.add_argument("--date")
     deliver.add_argument("--adapter", default="mock")
     audit = commands.add_parser("audit-research", help="Validate a PRIVATE live research package; never publish or send")
     audit.add_argument("directory", type=Path)
@@ -47,6 +46,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "run":
+            from .pipeline import run
             result = run(args.state_dir, args.fixture, as_of=args.as_of, requested_date=args.date,
                          allow_backfill=args.allow_backfill, adapter=args.adapter, history_dir=args.history_dir)
         elif args.command == "audit-research":
@@ -60,7 +60,8 @@ def main(argv=None):
         elif args.command == "source-followup":
             result = source_followup(args.ledger, args.operations, args.since)
         else:
-            result = simulate_delivery(args.state_dir, args.date, adapter=args.adapter)
+            from .pipeline import TZ, simulate_delivery
+            result = simulate_delivery(args.state_dir, args.date or datetime.now(TZ).date().isoformat(), adapter=args.adapter)
         print(json_text(result), end="")
         return 3 if args.command == "audit-research" and result["readiness"] == "blocked" else 0
     except (BriefError, PreflightError, OSError) as exc:
