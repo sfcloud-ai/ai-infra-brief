@@ -30,7 +30,7 @@ def main(argv=None):
     audit.add_argument("--grant-receipt", type=Path, action="append", default=[],
                        help="Independently read T4 control receipt outside the package; repeat per direct cancellation grant")
     audit.add_argument("--retained-timing-status", type=Path, action="append", default=[],
-                       help="Independent T4 status page for the settled Research or a retained zero-dispatch reservation")
+                       help="Independent one-operation T4 status page for each direct cancellation, plus Research if needed for a measured subtotal")
     audit.add_argument("--expected-audit-prompt-sha256", help="Audit prompt digest from the independent frozen launch inputs")
     audit.add_argument("--historical-unpinned", action="store_true", help="Explicitly verify a private historical Slack fixture")
     preflight = commands.add_parser("preflight-research", help="Validate frozen Research input and optional private stage output")

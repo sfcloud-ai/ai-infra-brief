@@ -133,6 +133,13 @@ def _timing_status_records(paths, root, metadata, max_records):
     return records, head
 
 
+def _matches_settled_cancellation(op, record, attempt):
+    return (op.get("kind") == "source" and "elapsed_seconds" in op and op["elapsed_seconds"] is None
+            and op.get("input_hash") == source_identity(record["url"])["hash"]
+            and op.get("result_file") == attempt["not_dispatched_evidence_sha256"]
+            and op.get("reserved_seconds") == attempt["reserved_seconds"] > 0)
+
+
 def _retained_timing_subtotal(record, records, authenticated_cancellations):
     attempts = record["attempt_records"]
     missing = [attempt for attempt in attempts if attempt["elapsed_seconds"] is None]
@@ -148,10 +155,7 @@ def _retained_timing_subtotal(record, records, authenticated_cancellations):
         _require(attempt["status"] == "not_dispatched" and key in authenticated_cancellations and proof,
                  "Missing retained timing requires independently authenticated zero dispatch")
         op, receipt_sha = proof
-        _require(op.get("kind") == "source" and "elapsed_seconds" in op and op["elapsed_seconds"] is None
-                 and op.get("input_hash") == source_identity(record["url"])["hash"]
-                 and op["result_file"] == attempt["not_dispatched_evidence_sha256"]
-                 and op.get("reserved_seconds") == attempt["reserved_seconds"] > 0,
+        _require(_matches_settled_cancellation(op, record, attempt),
                  "Retained timing requires the original source result and its full reservation")
         proofs.append({"operation_id": key, "archive_sha256": op["result_archive"],
                        "result_sha256": op["result_file"], "status_sha256": receipt_sha,
@@ -507,6 +511,7 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
              "Retained timing compatibility only applies to a frozen direct first edition")
     timing_status, timing_head = _timing_status_records(retained_timing_status, root, metadata, attempt_count + 1)
     timing_subtotals = {}
+    used_cancellation_status = set()
     for path in grant_receipts:
         resolved = Path(path).resolve(strict=True)
         _require(root not in resolved.parents and resolved.is_file(),
@@ -682,11 +687,14 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                 proof = authoritative_grants.get(result["grant_command_id"])
                 _require(proof is not None and proof[0] == grant_sha,
                          "Original grant bytes differ from the independently read T4 receipt")
-                if operation_id in timing_status:
-                    grant_run = proof[1].get("run")
-                    _require(isinstance(grant_run, dict)
-                             and (grant_run.get("plan_hash"), grant_run.get("inputs_hash")) == timing_head[:2],
-                             "Retained timing status and original grant must share their frozen plan and inputs")
+                settled = timing_status.get(operation_id)
+                _require(settled is not None and _matches_settled_cancellation(settled[0], record, attempt),
+                         "Direct no-dispatch evidence requires the original independently read T4 settlement")
+                grant_run = proof[1].get("run")
+                _require(isinstance(grant_run, dict)
+                         and (grant_run.get("plan_hash"), grant_run.get("inputs_hash")) == timing_head[:2],
+                         "Retained timing status and original grant must share their frozen plan and inputs")
+                used_cancellation_status.add(operation_id)
                 _require(raw.startswith(b"{") and raw.endswith(b"}\n") and b"\x00" not in raw
                          and raw.count(b"\n") == 1 and b"\r" not in raw,
                          "Typed direct grant requires its original UTF-8 wire bytes")
@@ -1180,13 +1188,12 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                      and all(isinstance(item, dict) for item in checks.values()), "Invalid settled topic evidence")
             if timing_subtotals:
                 attempt = research["attempt_records"][-1]
-                used = {proof["operation_id"] for _, proofs in timing_subtotals.values() for proof in proofs}
                 matching = [(key, op, receipt_sha) for key, (op, receipt_sha) in timing_status.items()
                             if op.get("kind") == "model" and op.get("operation_key") == "research"
                             and op["result_file"] == attempt["result_sha256"] and op.get("input_hash") == attempt["input_sha256"]
                             and op.get("reserved_seconds") == attempt["reserved_seconds"]
                             and op.get("elapsed_seconds") == attempt["elapsed_seconds"]]
-                _require(len(matching) == 1 and used | {matching[0][0]} == set(timing_status)
+                _require(len(matching) == 1 and used_cancellation_status | {matching[0][0]} == set(timing_status)
                          and all(sum(original == record for original in originals) == 1
                                  for record, _ in timing_subtotals.values()),
                          "Retained timing must match exactly the original settled Research snapshot and native operations")
@@ -1455,7 +1462,8 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
             "readiness": "blocked" if blockers else ("partial" if coverage_gaps else ("ready" if selected_count else "zero_items")),
             "blockers": sorted(set(blockers)), "candidate_count": len(by_event), "selected_count": selected_count,
             "status_entry_count": len(status_entries), "delivery_allowed": False}
-    _require(not timing_status or timing_provenance is not None, "Unused or unbound retained timing status pages")
+    _require(timing_provenance is not None or used_cancellation_status == set(timing_status),
+             "Unused or unbound retained timing status pages")
     if timing_provenance is not None:
         result["retained_timing_compatibility"] = timing_provenance
     if metadata["schema_version"] != "1.0":

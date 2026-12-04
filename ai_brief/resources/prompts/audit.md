@@ -5,7 +5,7 @@
 
 Delivery-Transport: t4_direct_v1
 
-Direct audit: read the expected audit.md SHA-256 from the original pinned launch inputs, outside the evidence directory, and pass it as --expected-audit-prompt-sha256 on every run. Direct cancellation audit: query T4 command-receipt once per distinct grant_command_id referenced by a not_dispatched source attempt, and never for successful-only grants. Pass those untouched control_observed responses through --grant-receipt outside the evidence directory. Match its original_grant_receipt_sha256 with the archived evidence. Do not create a replacement receipt or include private records in the public bundle.
+Direct audit: read the expected audit.md SHA-256 from the original pinned launch inputs, outside the evidence directory, and pass it as --expected-audit-prompt-sha256 on every run. Direct cancellation audit: query T4 command-receipt once per distinct grant_command_id referenced by a not_dispatched source attempt, and never for successful-only grants. Pass those untouched control_observed responses through --grant-receipt outside the evidence directory. Match its original_grant_receipt_sha256 with the archived evidence. Independently read the settled T4 operation for each direct cancellation at the same native revision and pass each single-operation page via --retained-timing-status. Require the original result digest and the full retained reservation. Do not create a replacement receipt or include private records in the public bundle.
 
 仅在当期启动清单固定新版 T4 直连时，遵循已冻结的 delivery.md 中“T4 直连生产路由”；本节只覆盖旧传输方式，不改变取证、预算、审计和送达标准。
 
@@ -142,7 +142,7 @@ v1.0、v1.1 保持原覆盖门槛。只有任务明确采用“发布已核实�
 
 `ai-brief audit-research /absolute/private/task-directory --expected-audit-prompt-sha256 <frozen-launch-audit-sha256>`
 
-从独立冻结的启动输入取 SHA。若有直连的未执行授权，逐条追加 `--grant-receipt /absolute/private/receipt.json`，文件从 T4 读回，保存在包外。
+从独立冻结的启动输入取 SHA。若有直连的未执行授权，逐条追加 `--grant-receipt /absolute/private/receipt.json`，逐笔读取同一修订的原生结算状态，单操作页用 `--retained-timing-status` 传入。核对原结果摘要和完整保留的预约秒数，两类回执都保存在包外。
 
 验证没有独立摘要的旧 Slack 留档时，单独运行 `ai-brief audit-research /absolute/private/task-directory --historical-unpinned`。
 
