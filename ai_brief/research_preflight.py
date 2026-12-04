@@ -102,6 +102,10 @@ def _project_source_results(document, request, directory):
     validate_stage_input(projected, request, "research", _require)
     sources = []
     for row in projected["sources"]:
+        if "elapsed_seconds" in row:
+            elapsed = row["elapsed_seconds"]
+            _require(type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0,
+                     "Frozen source timing must be a nonnegative number")
         if "result_sha256" not in row and {"url", "status", "elapsed_seconds"} <= row.keys():
             try:
                 identity = source_identity(row["url"])["hash"]

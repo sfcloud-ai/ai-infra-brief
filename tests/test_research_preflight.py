@@ -73,6 +73,12 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
         with self.assertRaisesRegex(BriefError, "changed a retained source operation"):
             preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
+        changed_prior, changed_sha = self.write("changed-prior.json", {**original, "sources": [
+            compact, {**earlier, "elapsed_seconds": True},
+        ]})
+        changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
+        with self.assertRaisesRegex(BriefError, "Frozen source timing must be a nonnegative number"):
+            preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
         equivalent_url = earlier["url"].replace("arxiv.org/", "arxiv.org:443/")
         self.assertNotEqual(equivalent_url, earlier["url"])
         self.assertEqual(source_identity(equivalent_url)["hash"], source_identity(earlier["url"])["hash"])
