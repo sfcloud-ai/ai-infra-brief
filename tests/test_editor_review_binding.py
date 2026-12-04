@@ -49,6 +49,16 @@ class EditorReviewBindingTests(unittest.TestCase):
         started = datetime.fromisoformat(grant["started_at"])
         finished = datetime.fromisoformat("2026-12-04T07:11:40.003+08:00")
         _validate_operation_clock(grant, start, result, started, finished, 700)
+        native_grant = grant | {"receipt_sha256": "b" * 64}
+        dispatch = dict(status="dispatch_consumed", kind="model", key="editor",
+                        request_id=grant["request_id"], operation_id=grant["operation_id"],
+                        command_id=grant["grant_command_id"], receipt_hash=native_grant["receipt_sha256"],
+                        input_sha256=grant["input_sha256"], reserved_seconds=900)
+        native_start = start | {"clock": "node_hrtime_v1", "native_dispatch": dispatch}
+        self.assertTrue(_validate_operation_clock(native_grant, native_start, result, started, finished, 700))
+        for bad_start in (start, native_start | {"native_dispatch": {**dispatch, "operation_id": "other"}}):
+            with self.assertRaisesRegex(ValueError, "original native dispatch"):
+                _validate_operation_clock(native_grant, bad_start, result, started, finished, 700)
         with self.assertRaisesRegex(ValueError, "operation clock"):
             _validate_operation_clock(grant, start, result, started, finished, 1)
         with self.assertRaisesRegex(ValueError, "stage start"):

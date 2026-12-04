@@ -73,6 +73,15 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
         with self.assertRaisesRegex(BriefError, "changed a retained source operation"):
             preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
+        equivalent_url = earlier["url"].replace("arxiv.org/", "arxiv.org:443/")
+        self.assertNotEqual(equivalent_url, earlier["url"])
+        self.assertEqual(source_identity(equivalent_url)["hash"], source_identity(earlier["url"])["hash"])
+        changed_prior, changed_sha = self.write("changed-prior.json", {**original, "sources": [
+            compact, {**earlier, "url": equivalent_url},
+        ]})
+        changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
+        with self.assertRaisesRegex(BriefError, "changed a retained source operation"):
+            preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
         _, bad_digest = self.write("payload-bad.json", {**original, "continuation": {}})
         wrong, _ = self.write("manifest-bad.json", {**manifest, "payload_sha256": bad_digest})
         with self.assertRaisesRegex(BriefError, "checkpoint and evidence binding"):
@@ -112,6 +121,12 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
                     preflight_research(path, source_artifacts=self.root)
             else:
                 self.assertEqual(preflight_research(path, source_artifacts=self.root)["preflight"], "input")
+        false_full_row = dict(operation_id=operation, result_sha256=self.artifact(valid),
+                              url="https://example.org/other", status="ok", elapsed_seconds=1,
+                              input_sha256=identity, body_sha256=valid["content_sha256"])
+        path, _ = self.write("false-full.json", dict(request_id=REQUEST, stage="research", sources=[false_full_row]))
+        with self.assertRaisesRegex(BriefError, "Frozen source result identity differs"):
+            preflight_research(path, source_artifacts=self.root)
 
     def test_nested_native_inventory_uses_the_original_settlement(self):
         rows = []

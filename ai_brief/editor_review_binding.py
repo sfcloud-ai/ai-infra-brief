@@ -73,6 +73,21 @@ def _validate_operation_clock(grant, start_record, result, started, finished, el
                      for key in ("request_id", "operation_id", "input_sha256", "epoch", "grant_revision",
                                  "grant_command_id", "started_at", "reserved_seconds")),
              "Editor timing does not match the original stage start")
+    native_timing = ("receipt_sha256" in grant or "native_dispatch" in start_record
+                     or "clock" in start_record)
+    if native_timing:
+        dispatch = start_record.get("native_dispatch")
+        receipt = grant.get("receipt_sha256")
+        expected = {
+            "status": "dispatch_consumed", "kind": "model", "key": "editor",
+            "request_id": grant["request_id"], "operation_id": grant["operation_id"],
+            "command_id": grant["grant_command_id"], "receipt_hash": receipt,
+            "input_sha256": grant["input_sha256"], "reserved_seconds": grant["reserved_seconds"],
+        }
+        _require(start_record.get("clock") == "node_hrtime_v1"
+                 and isinstance(receipt, str) and re.fullmatch(r"[a-f0-9]{64}", receipt)
+                 and isinstance(dispatch, dict) and all(dispatch.get(key) == value for key, value in expected.items()),
+                 "Editor timing does not match the original native dispatch")
     start_ns = start_record.get("start_monotonic_ns")
     end_ns = result.get("end_monotonic_ns")
     _require(isinstance(start_ns, str) and re.fullmatch(r"[0-9]{1,20}", start_ns)
@@ -85,6 +100,7 @@ def _validate_operation_clock(grant, start_record, result, started, finished, el
     _require(measured > 0 and abs(elapsed - measured) <= 1e-6
              and abs((finished - started).total_seconds() - measured) <= 1,
              "Editor elapsed time differs from the original operation clock")
+    return native_timing
 
 
 def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, stage_result,
@@ -114,8 +130,8 @@ def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, st
              and result["reserved_seconds"] == reserved,
              "stage result is outside the original Editor budget")
     start_record = json.loads(stage_start)
-    _validate_operation_clock(grant, start_record, result, start, finish, elapsed)
-    if stage_finish is not None or start_record.get("clock") == "node_hrtime_v1":
+    native_timing = _validate_operation_clock(grant, start_record, result, start, finish, elapsed)
+    if stage_finish is not None or native_timing:
         try:
             timing = json.loads(stage_finish) if stage_finish is not None else None
         except (ValueError, UnicodeError):

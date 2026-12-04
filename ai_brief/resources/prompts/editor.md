@@ -5,7 +5,7 @@
 
 仅在当期启动清单固定新版 T4 直连时，遵循已冻结的 delivery.md 中“T4 直连生产路由”；本节只覆盖旧传输方式，不改变取证、预算、审计和送达标准。
 
-从 T4 核对原研究结算。原 Editor 对话在开始编辑前用 client ALIAS editor-claim REQUEST ABSOLUTE_GRANT ABSOLUTE_TIMING OPERATION_ID ABSOLUTE_FROZEN_INPUT ABSOLUTE_STAGE_START 领取；只用新鲜返回的 editor_dispatch_consumed，从原授权和领取回执固定操作与预算并保留原字节。未知先对账，不重新开始；查到的旧回执只用于对账，不能当新领取。不要用单轮模型执行器启动 Editor。在 Editor 操作仍开放时，把第一份完整草稿交既有 Audit 做独立事实签核；修订后以匹配最终六篇、横版海报和哈希的签核作为结算前置。从既有 Audit 对话接收最终签核原件和摘要，用 python -m ai_brief.editor_review_binding ABSOLUTE_OPERATION_DIR ABSOLUTE_GRANT_CONTEXT ABSOLUTE_AUDIT_SIGNOFF ARCHIVE_COMMAND_ID PREVIOUS_SHA ABSOLUTE_ARCHIVE 封存签核版。授权上下文取自原领取和原操作计时，Audit 对话取自本机固定角色配置；不采用稿件自带的声明。领取成功后保留客户端写出的 `stage-start.json`。完成签核后先在同一执行机调用 `editor-finish REQUEST ABSOLUTE_STAGE_START ABSOLUTE_STAGE_FINISH`，将原始 `stage-finish.json` 的结束时间和耗时填入结果；封存时核验两份计时原件。按既有 put、原件读回、settle 流程只结算一次。结算 Editor 后，再交既有 Audit 做正式审核。编辑输出不替代审核或发布。
+从 T4 核对原研究结算。原 Editor 对话在开始编辑前用 client ALIAS editor-claim REQUEST ABSOLUTE_GRANT ABSOLUTE_TIMING OPERATION_ID ABSOLUTE_FROZEN_INPUT ABSOLUTE_STAGE_START 领取；只用新鲜返回的 editor_dispatch_consumed，从原授权和领取回执固定操作与预算并保留原字节。未知先对账，不重新开始；查到的旧回执只用于对账，不能当新领取。不要用单轮模型执行器启动 Editor。在 Editor 操作仍开放时，把第一份完整草稿交既有 Audit 做独立事实签核；修订后以匹配最终六篇、横版海报和哈希的签核作为结算前置。从既有 Audit 对话接收最终签核原件和摘要，用 python -m ai_brief.editor_review_binding ABSOLUTE_OPERATION_DIR ABSOLUTE_GRANT_CONTEXT ABSOLUTE_AUDIT_SIGNOFF ARCHIVE_COMMAND_ID PREVIOUS_SHA ABSOLUTE_ARCHIVE 封存签核版。授权上下文取自原领取和原操作计时，原生直连时将原领取的 receipt_sha256 放入授权上下文，Audit 对话取自本机固定角色配置；不采用稿件自带的声明。领取成功后保留客户端写出的 `stage-start.json`。完成签核后先在同一执行机调用 `editor-finish REQUEST ABSOLUTE_STAGE_START ABSOLUTE_STAGE_FINISH`，将原始 `stage-finish.json` 的结束时间和耗时填入结果；封存时核验两份计时原件。按既有 put、原件读回、settle 流程只结算一次。结算 Editor 后，再交既有 Audit 做正式审核。编辑输出不替代审核或发布。
 
 ## 六主题整期交付
 
