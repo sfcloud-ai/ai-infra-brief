@@ -13,8 +13,7 @@ from .storage import BriefError, read_json
 RESOURCE_ROOT = Path(str(files("ai_brief").joinpath("resources")))
 
 
-def validate(name, data, project=RESOURCE_ROOT):
-    schema = read_json(Path(project) / "schemas" / f"{name}.schema.json")
+def validate_schema(name, data, schema):
     # 内置 schema 必须自包含，防止校验过程触发远程引用读取。
     def reject_refs(node):
         if isinstance(node, dict):
@@ -31,6 +30,11 @@ def validate(name, data, project=RESOURCE_ROOT):
     if errors:
         error = errors[0]
         raise BriefError(f"{name} schema: {list(error.path)}: {error.message}")
+
+
+def validate(name, data, project=RESOURCE_ROOT):
+    schema = read_json(Path(project) / "schemas" / f"{name}.schema.json")
+    validate_schema(name, data, schema)
     for field in ("as_of", "created_at", "updated_at"):
         if field in data:
             parse_time(data[field])

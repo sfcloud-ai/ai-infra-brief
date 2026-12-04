@@ -14,6 +14,29 @@ SHA = re.compile(r"[a-f0-9]{64}")
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
 
 
+def validate_stage_input(document, request, stage, need):
+    source_fields = set("batch operation_id input_sha256 url status elapsed_seconds result_file result_sha256 body_file body_sha256 source_label".split())
+    research_fields = set("operation_id input_file input_sha256 result_file result_sha256 status elapsed_seconds outputs".split())
+    output_fields = {"name", "path", "sha256", "bytes"}
+    def sha(value):
+        return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+    need(document.get("request_id") == request and document.get("stage") == stage
+         and isinstance(document.get("sources"), list)
+         and all(isinstance(source, dict) and set(source) <= source_fields and "body_sha256" in source
+                 and (sha(source["body_sha256"]) or source["body_sha256"] is None
+                      and source.get("body_file") is None and source.get("status") not in ("ok", "success"))
+                 for source in document["sources"]),
+         "payload and original input must retain the stage input structure")
+    research_input = document.get("research")
+    need("research" not in document or isinstance(research_input, dict)
+         and set(research_input) <= research_fields and "outputs" in research_input,
+         "research input structure is invalid")
+    input_outputs = [] if research_input is None else research_input["outputs"]
+    need(isinstance(input_outputs, list) and all(isinstance(output, dict) and set(output) <= output_fields
+         and sha(output.get("sha256")) for output in input_outputs), "research input outputs are invalid")
+
+
 def settled_research_input(document, request, blob, need):
     """以冻结输入引用的原始结果和结算命令验证嵌套来源清单。"""
     rows = document.get("sources")
@@ -50,12 +73,18 @@ def settled_research_input(document, request, blob, need):
             identity = source_identity(row.get("url"))["hash"]
         except UnsupportedURL:
             identity = None
+        # 已结算的直连 GET 按操作、URL 和原始字节绑定，显示标签不参与绑定。
+        direct = receipt.get("transport") == "node_https_v1" and "source_id" not in receipt
+        label = row.get("source_id")
+        label_matches = ("source_id" not in row if direct else
+                         isinstance(label, str) and bool(label) and label == receipt.get("source_id"))
         check(isinstance(oid, str) and UUID.fullmatch(oid) and oid not in seen and receipt.get("request_id") == request
+              and label_matches
               and all(key in row and key in receipt and row[key] == receipt[key]
-                      for key in ("operation_id", "source_id", "url", "input_sha256", "status", "elapsed_seconds"))
-              and row["status"] in ("ok", "failed") and type(row["elapsed_seconds"]) in (int, float)
+                      for key in ("operation_id", "url", "input_sha256", "status", "elapsed_seconds"))
+              and row["status"] in ("ok", "failed", "timeout") and type(row["elapsed_seconds"]) in (int, float)
               and math.isfinite(row["elapsed_seconds"]) and row["elapsed_seconds"] >= 0
-              and type(receipt["elapsed_seconds"]) in (int, float) and isinstance(row["source_id"], str) and bool(row["source_id"])
+              and type(receipt["elapsed_seconds"]) in (int, float)
               and identity is not None and row["input_sha256"] == identity
               and isinstance(body, dict) and isinstance(raw_body, dict) and isinstance(body.get("sha256"), str)
               and SHA.fullmatch(body["sha256"]) and body["sha256"] == raw_body.get("sha256") == receipt.get("content_sha256")
@@ -302,24 +331,8 @@ def validate_continuation(metadata, record, attempt, previous, read, require, pa
         prior_input = referenced_editor_input(original, request, previous_id, obj, need)
         if payload.get("research") == original["research"]:
             payload = {**payload, "research": prior_input["research"]}
-    source_fields = set("batch operation_id input_sha256 url status elapsed_seconds result_file result_sha256 body_file body_sha256 source_label".split())
-    research_fields = set("operation_id input_file input_sha256 result_file result_sha256 status elapsed_seconds outputs".split())
-    output_fields = {"name", "path", "sha256", "bytes"}
     for document in (payload, prior_input):
-        need(document.get("request_id") == request and document.get("stage") == stage
-             and isinstance(document.get("sources"), list)
-             and all(isinstance(source, dict) and set(source) <= source_fields and "body_sha256" in source
-                     and (sha(source["body_sha256"]) or source["body_sha256"] is None
-                          and source.get("body_file") is None and source.get("status") not in ("ok", "success"))
-                     for source in document["sources"]),
-             "payload and original input must retain the stage input structure")
-        research_input = document.get("research")
-        need("research" not in document or isinstance(research_input, dict)
-             and set(research_input) <= research_fields and "outputs" in research_input,
-             "research input structure is invalid")
-        input_outputs = [] if research_input is None else research_input["outputs"]
-        need(isinstance(input_outputs, list) and all(isinstance(output, dict) and set(output) <= output_fields
-             and sha(output.get("sha256")) for output in input_outputs), "research input outputs are invalid")
+        validate_stage_input(document, request, stage, need)
     binding = payload.get("continuation")
     need(exact(binding, "previous_operation_id checkpoint_archive_sha256 checkpoint_file_sha256 added_evidence")
          and all(binding[k] == manifest[k] for k in binding)
@@ -394,16 +407,19 @@ def validate_continuation(metadata, record, attempt, previous, read, require, pa
             need(oid not in cancelled_ids, "executed source cannot reuse an undispatched operation")
             added_sources.add(oid)
             content_sha = result.get("content_sha256")
-            failed_context = stage == "research" and prior_input is not original and result.get("status") == "failed"
+            failed_context = stage == "research" and prior_input is not original and (result.get("status") == "failed"
+                              or result.get("transport") == "node_https_v1" and result.get("status") == "timeout")
+            exit_code = (result.get("transport_exit_code") if result.get("transport") == "node_https_v1"
+                         else result.get("curl_exit_code"))
             if failed_context:
                 need(result.get("dispatch_started") is True and type(result.get("attempts_in_this_operation")) is int
                      and result["attempts_in_this_operation"] == 1 and isinstance(result.get("error"), str) and result["error"].strip()
-                     and type(result.get("curl_exit_code")) is int and (result["curl_exit_code"] != 0
+                     and type(exit_code) is int and (exit_code != 0
                      or type(result.get("http_status")) is int and not 200 <= result["http_status"] < 300)
                      and sha(content_sha), "failed context must bind an executed GET failure")
             else:
                 need(result.get("status") in ("ok", "success") and result.get("response_complete") is True
-                 and result.get("curl_exit_code") == 0 and type(result.get("curl_exit_code")) is int
+                 and exit_code == 0 and type(exit_code) is int
                  and result.get("error") == "" and type(result.get("http_status")) is int
                  and 200 <= result["http_status"] < 300 and sha(content_sha), "source evidence must be a complete successful response")
             need(oid in linked, "source operation must map to a retained attempt")
@@ -413,7 +429,7 @@ def validate_continuation(metadata, record, attempt, previous, read, require, pa
                  and inputs[0].get("body_sha256") == content_sha,
                  "payload source must bind the actual result and response")
             source_claim = inputs[0]
-            need(not failed_context or source_claim.get("status") == "failed", "failed context must retain failed status")
+            need(not failed_context or source_claim.get("status") == result["status"], "failed context must retain failed status")
             claimed_identity = None
             if "url" in source_claim:
                 try:
@@ -446,7 +462,7 @@ def validate_continuation(metadata, record, attempt, previous, read, require, pa
                  == result_identity["hash"] == grant_identity["hash"],
                  "source request fingerprint mismatch")
             used_links.add(oid)
-            need(source_attempt["status"] == ("failed" if failed_context else "ok") and source_attempt["error"] == result["error"]
+            need(source_attempt["status"] == (result["status"] if failed_context else "ok") and source_attempt["error"] == result["error"]
                  and source_attempt["elapsed_seconds"] == result["elapsed_seconds"]
                  and source_attempt["reserved_seconds"] == operation["max_seconds"], "source attempt binding mismatch")
             executed = [index for index, old in enumerate(source["attempt_records"]) if old["status"] != "not_dispatched"]

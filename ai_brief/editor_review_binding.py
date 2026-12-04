@@ -1,0 +1,226 @@
+"""将结算前的编辑结果与独立事实审核绑定。"""
+from base64 import b64decode, b64encode
+from datetime import datetime
+import math
+import re
+from hashlib import sha256
+import json
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _digest(data):
+    return sha256(data).hexdigest(), len(data)
+
+
+def _descriptor(value):
+    return value.get("sha256"), value.get("bytes")
+
+
+def _members(items):
+    result = {}
+    for item in items:
+        key = item["publication_path"]
+        _require(key not in result, "duplicate publication member")
+        result[key] = _descriptor(item)
+    return result
+
+
+def bind_editor_review(grant, review_request_bytes, signoff_bytes, bundle, draft, files):
+    """返回与现有操作绑定的独立审核摘要。
+
+    授权来自原生控制回执，审核结果来自已配置的独立审核角色。
+    两份载荷声明的路径仅作为元数据。
+    参与校验的内容均为调用方提供的最终原始字节。
+    """
+    request = json.loads(review_request_bytes)
+    signoff = json.loads(signoff_bytes)
+    claim = signoff["editor_grant"]
+    _require(request["request_id"] == signoff["request_id"] == grant["request_id"]
+             and request["operation_id"] == signoff["editor_operation_id"] == grant["operation_id"]
+             and claim["epoch"] == grant["epoch"] and claim["grant_revision"] == grant["grant_revision"]
+             and claim["input_sha256"] == grant["input_sha256"]
+             and claim["grant_command_id"] == grant["grant_command_id"]
+             and request["independent_role"] == grant["audit_thread_id"],
+             "review does not match the active Editor operation")
+    _require(request["stage"] == "editor"
+             and request["review_type"] == signoff["type"] == "in_stage_independent_fact_check"
+             and signoff["decision"] == "facts_approved",
+             "independent fact approval is required")
+    started, signed, deadline = map(datetime.fromisoformat,
+                                    (grant["started_at"], signoff["signed_at"], grant["deadline"]))
+    _require(all(t.tzinfo is not None for t in (started, signed, deadline)) and started <= signed < deadline,
+             "fact approval is outside the original Editor operation")
+    exact = signoff["exact_candidate"]
+    _require(_descriptor(exact["editor-review-request.json"]) == _digest(review_request_bytes),
+             "fact approval belongs to a different review request")
+    for name, key, actual in (("ai-brief-bundle.json", "bundle", bundle), ("draft.json", "draft", draft)):
+        _require(_descriptor(exact[name]) == _descriptor(request[key]) == _digest(actual),
+                 f"fact approval does not match final {key}")
+    expected = _members(request["files"])
+    _require(bool(expected) and _members(signoff["publication_members"]) == expected
+             and {path: _digest(raw) for path, raw in files.items()} == expected,
+             "fact approval does not match final publication files")
+    return sha256(signoff_bytes).hexdigest()
+
+
+def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, stage_result,
+                        *, command_id, previous_sha256):
+    """将本地编辑结果打包，供现有的 T4 归档和结算流程使用。
+
+    此函数不派发、不结算、不签署，也不授予发布许可。
+    协调方须先取得原生授权和独立审核原件，
+    再用现有的 T4 归档与结算命令处理返回的归档包。
+    """
+    signoff_hash = bind_editor_review(grant, review_request, signoff, bundle, draft, files)
+    result = json.loads(stage_result)
+    _require(result["stage"] == "editor" and result["dispatch_started"] is True
+             and result["stage_status"] in ("success", "ok")
+             and result["delivery_allowed"] is False
+             and result["request_id"] == grant["request_id"]
+             and result["operation_id"] == grant["operation_id"]
+             and result["epoch"] == grant["epoch"] and result["revision"] == grant["grant_revision"]
+             and result["input_sha256"] == grant["input_sha256"]
+             and result["grant_command_id"] == grant["grant_command_id"],
+             "stage result does not match the original Editor operation")
+    approved, start, finish, limit = map(datetime.fromisoformat,
+        (json.loads(signoff)["signed_at"], result["started_at"], result["finished_at"], grant["deadline"]))
+    elapsed, reserved = result["elapsed_seconds"], grant["reserved_seconds"]
+    _require(start == datetime.fromisoformat(grant["started_at"]) and start <= approved <= finish < limit
+             and type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 < elapsed <= reserved
+             and result["reserved_seconds"] == reserved,
+             "stage result is outside the original Editor budget")
+    _require(result["bundle_sha256"] == _digest(bundle)[0]
+             and result["draft_sha256"] == result["output_sha256"] == _digest(draft)[0]
+             and _descriptor(result["independent_fact_check"]) == (signoff_hash, len(signoff)),
+             "stage result does not bind the approved bytes")
+    request = re.fullmatch(r"morning-(\d{4})(\d{2})(\d{2})-r1", result["request_id"])
+    uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    _require(request and re.fullmatch(uuid, result["operation_id"]) and re.fullmatch(uuid, command_id)
+             and command_id != result["operation_id"]
+             and (previous_sha256 is None or re.fullmatch(r"[a-f0-9]{64}", previous_sha256)),
+             "invalid Editor archive identity")
+    report_date = "-".join(request.groups())
+    _require(result["report_date"] == report_date, "Editor report date differs")
+    prefix = f"editor/{result['operation_id']}/"
+    entries = {"stage-result.json": stage_result, "editor-review-request.json": review_request,
+               "checks/independent-fact-review.json": signoff, "draft.json": draft, "ai-brief-bundle.json": bundle}
+    _validate_publication_bundle(bundle, draft, files, report_date, result["request_id"])
+    # Publisher 可从不可变报告包恢复成员的原始字节。
+    # 保留独立草稿的原始字节，因为原生 stage-result 按其哈希引用草稿。
+    total = 0
+    packed = []
+    for path, content in sorted(entries.items()):
+        path = prefix + path
+        _require(len(path) <= 200 and re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", path, flags=re.ASCII)
+                 and not {".", ".."}.intersection(path.split("/")) and len(content) <= 8 * 1024 * 1024,
+                 "invalid Editor evidence path or size")
+        total += len(content)
+        _require(total <= 12 * 1024 * 1024 and len(packed) < 128, "Editor evidence exceeds archive limits")
+        packed.append({"path": path, "sha256": _digest(content)[0],
+                       "content_base64": b64encode(content).decode("ascii")})
+    archive = json.dumps({"schema_version": "research_archive_v1", "command_id": command_id,
+                          "request_id": result["request_id"], "report_date": report_date,
+                          "previous_sha256": previous_sha256, "files": packed},
+                         separators=(",", ":")).encode()
+    _require(len(archive) <= 16 * 1024 * 1024, "Editor archive exceeds wire limit")
+    return archive, {"archive_sha256": _digest(archive)[0], "result_sha256": _digest(stage_result)[0],
+                     "elapsed_seconds": elapsed}
+
+
+def _validate_publication_bundle(bundle, draft, files, report_date, request_id):
+    package = json.loads(bundle)
+    _require(isinstance(package, dict) and package.get("schema_version") == "1.0" and package.get("request_id") == request_id
+             and package.get("repository") == "sfcloud-ai/ai-infra-reports"
+             and isinstance(package.get("files"), list) and 0 < len(package["files"]) <= 64,
+             "publication bundle identity differs")
+    members, member_bytes, directories = {}, 0, set()
+    layout = re.compile(rf"(reports/{re.escape(report_date)}/(?:r1/)?)(report\.json|articles/[a-z0-9][a-z0-9-]{{0,79}}\.md|assets/[a-z0-9][a-z0-9-]{{0,79}}\.(?:png|jpg))")
+    for item in package["files"]:
+        _require(isinstance(item, dict) and set(item) == {"path", "sha256", "base64"}
+                 and all(isinstance(x, str) for x in item.values()), "invalid publication bundle member")
+        path = item["path"]
+        match = layout.fullmatch(path)
+        _require(match and path not in members, "invalid publication bundle member path")
+        directories.add(match[1])
+        content = b64decode(item["base64"], validate=True)
+        _require(content and b64encode(content).decode("ascii") == item["base64"]
+                 and _digest(content)[0] == item["sha256"], "publication bundle member bytes differ")
+        member_bytes += len(content)
+        _require(member_bytes <= 6 * 1024 * 1024, "decoded publication bundle exceeds size limit")
+        members[path] = _digest(content)
+    _require(len(directories) == 1 and members == {path: _digest(raw) for path, raw in files.items()}
+             and members.get(next(iter(directories)) + "report.json") == _digest(draft),
+             "publication bundle does not match the signed publication files")
+
+
+def main(argv=None):
+    import argparse
+    import os
+    from pathlib import Path
+    from tempfile import NamedTemporaryFile
+
+    parser = argparse.ArgumentParser(description="Pack a signed Editor result; never dispatch, upload or settle")
+    parser.add_argument("operation_dir", type=Path)
+    parser.add_argument("grant_context", type=Path)
+    parser.add_argument("audit_signoff", type=Path)
+    parser.add_argument("archive_command_id")
+    parser.add_argument("previous_sha256", help="Exact existing T4 head, or head-none")
+    parser.add_argument("archive", type=Path)
+    a = parser.parse_args(argv)
+
+    def read(path, limit=8 * 1024 * 1024):
+        _require(path.is_file() and path.absolute() == path.resolve(), "invalid Editor evidence file")
+        with path.open("rb") as stream:
+            content = stream.read(limit + 1)
+        _require(len(content) <= limit, "Editor evidence file exceeds archive limit")
+        return content
+
+    try:
+        base = a.operation_dir
+        grant = json.loads(read(a.grant_context, 32768))
+        review_request = read(base / "editor-review-request.json", 2 * 1024 * 1024)
+        signoff = read(a.audit_signoff, 2 * 1024 * 1024)
+        names = _members(json.loads(review_request)["files"])
+        _require(0 < len(names) <= 123, "invalid Editor publication file count")
+        files, total = {}, 0
+        edition = (base / "edition").absolute()
+        for name in names:
+            path = edition / name
+            _require(path.resolve().is_relative_to(edition), "invalid Editor publication path")
+            raw = read(path, min(8 * 1024 * 1024, 12 * 1024 * 1024 - total))
+            files[name] = raw
+            total += len(raw)
+        archive, receipt = seal_editor_archive(
+            grant, review_request, signoff, read(base / "ai-brief-bundle.json"), read(base / "draft.json"),
+            files, read(base / "stage-result.json"), command_id=a.archive_command_id,
+            previous_sha256=None if a.previous_sha256 == "head-none" else a.previous_sha256,
+        )
+        with NamedTemporaryFile(mode="wb", dir=a.archive.parent, delete=False) as candidate:
+            scratch = Path(candidate.name)
+            try:
+                candidate.write(archive)
+                candidate.flush()
+                os.fsync(candidate.fileno())
+            except BaseException:
+                candidate.close()
+                scratch.unlink()
+                raise
+        try:
+            try:
+                os.link(scratch, a.archive)
+            except FileExistsError:
+                _require(read(a.archive, len(archive)) == archive, "existing Editor archive differs")
+        finally:
+            scratch.unlink()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.exit(2, f"Editor archive not packed: {exc}\n")
+    print(json.dumps({"status": "packed", **receipt}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -96,7 +96,7 @@ class ResearchAuditTests(unittest.TestCase):
 
     def check(self):
         self.save()
-        return validate_audit(self.root)
+        return validate_audit(self.root, historical_unpinned=True)
 
     def reject(self, pattern):
         with self.assertRaisesRegex(BriefError, pattern):
@@ -122,7 +122,7 @@ class ResearchAuditTests(unittest.TestCase):
         self.partial_coverage()
         self.save()
         before = {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
-        result = validate_audit(self.root)
+        result = validate_audit(self.root, historical_unpinned=True)
         self.assertEqual(result["readiness"], "partial")
         self.assertEqual(result["coverage_incomplete"], ["vllm"])
         self.assertEqual(result["blockers"], [])
@@ -240,7 +240,7 @@ class ResearchAuditTests(unittest.TestCase):
         self.save()
         output = StringIO()
         with redirect_stdout(output):
-            self.assertEqual(main(["audit-research", str(self.root)]), 0)
+            self.assertEqual(main(["audit-research", "--historical-unpinned", str(self.root)]), 0)
         result = json.loads(output.getvalue())
         self.assertEqual(result["readiness"], "partial")
         self.assertFalse(result["delivery_allowed"])
@@ -251,7 +251,7 @@ class ResearchAuditTests(unittest.TestCase):
         self.missing_timing(self.audit["model_calls"][0])
         self.save()
         before = {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
-        result = validate_audit(self.root)
+        result = validate_audit(self.root, historical_unpinned=True)
         self.assertEqual(result["schema_version"], "1.1")
         self.assertEqual(result["readiness"], "ready")
         self.assertTrue(result["budget_unknown"])
@@ -341,7 +341,7 @@ class ResearchAuditTests(unittest.TestCase):
         self.save()
         output = StringIO()
         with redirect_stdout(output):
-            self.assertEqual(main(["audit-research", str(self.root)]), 0)
+            self.assertEqual(main(["audit-research", "--historical-unpinned", str(self.root)]), 0)
         result = json.loads(output.getvalue())
         self.assertTrue(result["budget_unknown"])
         self.assertFalse(result["delivery_allowed"])
@@ -449,7 +449,7 @@ class ResearchAuditTests(unittest.TestCase):
 
     def test_read_only_success_never_grants_delivery_or_changes_files(self):
         before = {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
-        result = validate_audit(self.root)
+        result = validate_audit(self.root, historical_unpinned=True)
         self.assertEqual(result["readiness"], "ready")
         self.assertFalse(result["delivery_allowed"])
         self.assertEqual(result["selected_count"], 1)
@@ -498,7 +498,7 @@ class ResearchAuditTests(unittest.TestCase):
                 original = path.read_bytes()
                 path.write_bytes(original + b"\n")
                 with self.assertRaisesRegex(BriefError, "fingerprint mismatch"):
-                    validate_audit(self.root)
+                    validate_audit(self.root, historical_unpinned=True)
                 path.write_bytes(original)
 
     def test_large_raw_evidence_retains_full_hash_and_tail_excerpt(self):
@@ -532,7 +532,7 @@ class ResearchAuditTests(unittest.TestCase):
         self.audit["inputs"]["history_sha256"] = hashlib.sha256(raw).hexdigest()
         self.root.joinpath("audit.json").write_bytes(encoded(self.audit))
         with self.assertRaisesRegex(BriefError, "Audit file exceeds size limit"):
-            validate_audit(self.root)
+            validate_audit(self.root, historical_unpinned=True)
 
     def test_large_evidence_preserves_exact_aggregate_byte_limit(self):
         self.save()
@@ -651,10 +651,10 @@ class ResearchAuditTests(unittest.TestCase):
         original = self.root.joinpath("audit.json").read_bytes()
         self.root.joinpath("audit.json").write_bytes(b'{"schema_version":"1.0","schema_version":"1.0"}')
         with self.assertRaisesRegex(BriefError, "Invalid audit JSON"):
-            validate_audit(self.root)
+            validate_audit(self.root, historical_unpinned=True)
         self.root.joinpath("audit.json").write_bytes(original.replace(b'"elapsed_seconds": 10', b'"elapsed_seconds": NaN'))
         with self.assertRaisesRegex(BriefError, "Invalid audit JSON"):
-            validate_audit(self.root)
+            validate_audit(self.root, historical_unpinned=True)
 
     def test_schema_rejects_unknown_fields_missing_stages_and_path_ids(self):
         self.audit["secret"] = "合成私有标记"
@@ -684,7 +684,7 @@ class ResearchAuditTests(unittest.TestCase):
                 self.save()
                 output = StringIO()
                 with redirect_stderr(output):
-                    self.assertEqual(main(["audit-research", str(self.root)]), 2)
+                    self.assertEqual(main(["audit-research", "--historical-unpinned", str(self.root)]), 2)
                 self.assertNotIn("task-customer-identity", output.getvalue())
                 record[key] = original
 
@@ -692,20 +692,20 @@ class ResearchAuditTests(unittest.TestCase):
         private = self.root / "private-task-identity"
         output = StringIO()
         with redirect_stderr(output):
-            self.assertEqual(main(["audit-research", str(private)]), 2)
+            self.assertEqual(main(["audit-research", "--historical-unpinned", str(private)]), 2)
         self.assertIn("Cannot read private audit package", output.getvalue())
         self.assertNotIn(str(private), output.getvalue())
         self.assertNotIn("private-task-identity", output.getvalue())
         private.symlink_to(private)
         output = StringIO()
         with redirect_stderr(output):
-            self.assertEqual(main(["audit-research", str(private)]), 2)
+            self.assertEqual(main(["audit-research", "--historical-unpinned", str(private)]), 2)
         self.assertIn("Cannot read private audit package", output.getvalue())
         self.assertNotIn("private-task-identity", output.getvalue())
         output = StringIO()
         with patch.object(Path, "open", side_effect=PermissionError(f"unreadable: {private}")):
             with redirect_stderr(output):
-                self.assertEqual(main(["audit-research", str(self.root)]), 2)
+                self.assertEqual(main(["audit-research", "--historical-unpinned", str(self.root)]), 2)
         self.assertIn("Cannot read private audit package", output.getvalue())
         self.assertNotIn(str(private), output.getvalue())
 
@@ -715,14 +715,14 @@ class ResearchAuditTests(unittest.TestCase):
             self.save()
             output = StringIO()
             with redirect_stdout(output):
-                code = main(["--state-dir", str(self.root / "unused"), "audit-research", str(self.root)])
+                code = main(["--state-dir", str(self.root / "unused"), "audit-research", "--historical-unpinned", str(self.root)])
             self.assertEqual(code, expected)
             self.assertFalse(self.root.joinpath("unused").exists())
             self.assertNotIn("合成私有标记", output.getvalue())
             self.assertFalse(json.loads(output.getvalue())["delivery_allowed"])
         self.root.joinpath("audit.json").write_text("{}")
         with redirect_stderr(StringIO()):
-            self.assertEqual(main(["audit-research", str(self.root)]), 2)
+            self.assertEqual(main(["audit-research", "--historical-unpinned", str(self.root)]), 2)
 
 
 if __name__ == "__main__":

@@ -79,18 +79,98 @@ def _require(condition, message):
         raise BriefError(message)
 
 
+def _validate_attempt_aggregate(elapsed, attempts, known):
+    if elapsed is not None:
+        _require(all(a["elapsed_seconds"] is not None for a in attempts),
+                 "Known aggregate duration requires complete per-attempt timing; retain and reconcile the known timing evidence")
+        _require(elapsed + LAYERED_TIME_TOLERANCE >= known, "Cumulative duration is less than retained attempts")
+
+
+def _timing_status_records(paths, root, metadata, max_records):
+    request = "morning-" + metadata["date"].replace("-", "") + "-r1"
+    _require(len(paths) <= max_records, "Too many retained timing status pages")
+    records, head = {}, None
+    for path in paths:
+        resolved = Path(path).resolve(strict=True)
+        _require(root not in resolved.parents and resolved.is_file(),
+                 "Retained timing status must be independently read from T4 outside the audit package")
+        with resolved.open("rb") as stream:
+            raw = stream.read(32_769)
+        _require(len(raw) <= 32_768, "Retained timing status exceeds size limit")
+        envelope = _json(raw, "independent T4 status")
+        result = envelope.get("result") if isinstance(envelope, dict) else None
+        _require(isinstance(result, dict) and envelope.get("type") == "control_observed"
+                 and result.get("status") == "observed" and result.get("request_id") == request
+                 and result.get("command_transport") == "t4_direct_control_v1",
+                 "Retained timing requires an independent direct T4 status page")
+        run, operations = result.get("run"), result.get("operations")
+        _require(isinstance(run, dict) and run.get("request_id") == request
+                 and isinstance(operations, list) and len(operations) == 1 and isinstance(operations[0], dict),
+                 "Retained timing status must identify one operation on the original run")
+        plan_base64 = result.get("plan_base64")
+        _require(isinstance(plan_base64, str), "Retained timing status must contain the original plan")
+        try:
+            raw_plan = base64.b64decode(plan_base64, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise BriefError("Retained timing status has invalid original plan bytes") from exc
+        plan = _json(raw_plan, "original timing plan")
+        _require(isinstance(plan, dict) and hashlib.sha256(raw_plan).hexdigest() == run.get("plan_hash")
+                 and plan.get("request_id") == request and plan.get("prompt_commit_sha") == metadata["inputs"]["prompt_commit"]
+                 and plan.get("reports_commit_sha") == metadata["inputs"]["history_commit"],
+                 "Retained timing status plan differs from the original audit inputs")
+        binding = tuple(run.get(key) for key in ("plan_hash", "inputs_hash", "owner_id", "epoch", "revision"))
+        _require(all(value is not None for value in binding) and (head is None or head == binding),
+                 "Retained timing pages must match the same native ledger revision")
+        head = binding
+        op = operations[0]
+        key = op.get("operation_id")
+        _require(isinstance(key, str) and key not in records and op.get("request_id") == request
+                 and op.get("phase") == "acknowledged"
+                 and all(isinstance(op.get(field), str) and re.fullmatch(r"[a-f0-9]{64}", op[field])
+                         for field in ("result_file", "result_archive")),
+                 "Retained timing requires a distinct settled operation with original archive and result hashes")
+        records[key] = (op, hashlib.sha256(raw).hexdigest())
+    return records, head
+
+
+def _retained_timing_subtotal(record, records, authenticated_cancellations):
+    attempts = record["attempt_records"]
+    missing = [attempt for attempt in attempts if attempt["elapsed_seconds"] is None]
+    measured = [attempt for attempt in attempts if attempt["elapsed_seconds"] is not None]
+    _require(measured and all(attempt["status"] != "unknown" for attempt in measured)
+             and Decimal(str(record["elapsed_seconds"])) ==
+             sum(Decimal(str(attempt["elapsed_seconds"])) for attempt in measured),
+             "Retained timing subtotal must exactly match all measured attempts")
+    proofs = []
+    for attempt in missing:
+        key = attempt.get("operation_id")
+        proof = records.get(key)
+        _require(attempt["status"] == "not_dispatched" and key in authenticated_cancellations and proof,
+                 "Missing retained timing requires independently authenticated zero dispatch")
+        op, receipt_sha = proof
+        _require(op.get("kind") == "source" and "elapsed_seconds" in op and op["elapsed_seconds"] is None
+                 and op.get("input_hash") == source_identity(record["url"])["hash"]
+                 and op["result_file"] == attempt["not_dispatched_evidence_sha256"]
+                 and op.get("reserved_seconds") == attempt["reserved_seconds"] > 0,
+                 "Retained timing requires the original source result and its full reservation")
+        proofs.append({"operation_id": key, "archive_sha256": op["result_archive"],
+                       "result_sha256": op["result_file"], "status_sha256": receipt_sha,
+                       "reserved_seconds": op["reserved_seconds"]})
+    return proofs
+
+
 def _settled_research(call, read):
     """读取同一次结算中的专题交接及覆盖快照，各自校验原件摘要。"""
     if not call or call["status"] not in {"ok", "partial"} or not call.get("attempt_records"):
-        return {}, {}
+        return {}, {}, None
     attempt = call["attempt_records"][-1]
     digest = attempt.get("result_sha256")
     if not digest:
-        return {}, {}
+        return {}, {}, None
     raw = read(f"stage_artifacts/{digest}.json", MAX_PACKAGE_BYTES)
     result = _json(raw, "research result")
     if not isinstance(result, dict) or not isinstance(result.get("outputs", []), list):
-        return {}, {}
+        return {}, {}, None
     matches = []
     for item in result.get("outputs", []):
         if not isinstance(item, dict):
@@ -102,7 +182,7 @@ def _settled_research(call, read):
     if not matches and result.get("output_sha256"):
         matches = [result["output_sha256"]]
     if not matches:
-        return {}, {}
+        return {}, {}, None
     status = result.get("stage_status", result.get("status"))
     _require(hashlib.sha256(raw).hexdigest() == digest and result.get("stage") == "research"
              and result.get("input_sha256") == attempt["input_sha256"]
@@ -129,7 +209,7 @@ def _settled_research(call, read):
              and isinstance(findings.get("page_status_sources", {}), dict)
              and all(page in PAGE_CHECKS and isinstance(items, list) for page, items in findings.get("page_status_sources", {}).items()),
              "Invalid research topic handoff")
-    return findings, snapshot
+    return findings, snapshot, snapshot_sha or matches[0]
 
 
 def _assigned_primary_matches(assignment, findings, url, reads, settled_sources):
@@ -174,10 +254,14 @@ def _url(value):
     _require(valid, "Source URL must be HTTP(S), with a hostname and no credentials")
 
 
-def validate_audit(directory, *, edition_migration=None):
+def validate_audit(directory, *, edition_migration=None, grant_receipts=(), expected_audit_prompt_sha256=None,
+                   historical_unpinned=False, retained_timing_status=()):
     """验证文件绑定及审计一致性；所有文件错误均隐去私有路径。"""
+    _require((expected_audit_prompt_sha256 is not None) != historical_unpinned,
+             "Pass an independent frozen audit prompt fingerprint, or explicitly select historical verification")
     try:
-        return _validate_audit(directory, edition_migration)
+        return _validate_audit(directory, edition_migration, grant_receipts, expected_audit_prompt_sha256,
+                               retained_timing_status=retained_timing_status)
     except (OSError, RuntimeError) as exc:
         raise BriefError("Cannot read private audit package") from exc
 
@@ -210,7 +294,8 @@ class _SourceTexts:
         return self.read(relative, MAX_PACKAGE_BYTES).decode("utf-8")
 
 
-def _validate_audit(directory, edition_migration=None):
+def _validate_audit(directory, edition_migration=None, grant_receipts=(), expected_audit_prompt_sha256=None,
+                    historical_unpinned=False, retained_timing_status=()):
     """只读检查；通过不等于证实事实或允许公开私有材料。"""
     root = Path(directory).resolve(strict=True)
     total = 0
@@ -400,6 +485,52 @@ def _validate_audit(directory, edition_migration=None):
     for name, expected in metadata["inputs"]["prompt_hashes"].items():
         _require(hashlib.sha256(read(f"prompts/{name}")).hexdigest() == expected, "Prompt fingerprint mismatch")
     audit_prompt = read("prompts/audit.md")
+    direct_transport = b"Delivery-Transport: t4_direct_v1" in audit_prompt.splitlines()
+    # 以当期固定的审计策略选择传输，交付手册可同时说明两条路线。
+    if expected_audit_prompt_sha256 is not None:
+        _require(isinstance(expected_audit_prompt_sha256, str)
+                 and re.fullmatch(r"[a-f0-9]{64}", expected_audit_prompt_sha256)
+                 and hashlib.sha256(audit_prompt).hexdigest() == expected_audit_prompt_sha256,
+                 "Audit prompt differs from the independent frozen launch fingerprint")
+    _require(not direct_transport or expected_audit_prompt_sha256 is not None,
+             "Direct run requires the independent frozen audit prompt fingerprint")
+    authoritative_grants = {}
+    used_grant_receipts = set()
+    _require(direct_transport or not grant_receipts, "Independent direct grants are not permitted on a legacy run")
+    attempt_count = sum(
+        attempt["status"] == "not_dispatched"
+        for source in metadata["sources"]
+        for attempt in source.get("attempt_records", ())
+    )
+    _require(len(grant_receipts) <= attempt_count, "Too many independent grant receipts")
+    _require(not retained_timing_status or direct_transport and layered_budget and page_scope is None,
+             "Retained timing compatibility only applies to a frozen direct first edition")
+    timing_status, timing_head = _timing_status_records(retained_timing_status, root, metadata, attempt_count + 1)
+    timing_subtotals = {}
+    for path in grant_receipts:
+        resolved = Path(path).resolve(strict=True)
+        _require(root not in resolved.parents and resolved.is_file(),
+                 "Independent grant receipt must be read back from T4 outside the evidence package")
+        with resolved.open("rb") as f:
+            raw_receipt = f.read(32_769)
+        _require(len(raw_receipt) <= 32_768, "Independent grant receipt exceeds size limit")
+        receipt_envelope = _json(raw_receipt, "independent T4 grant receipt")
+        receipt_result = receipt_envelope.get("result") if isinstance(receipt_envelope, dict) else None
+        _require(isinstance(receipt_result, dict) and receipt_envelope.get("type") == "control_observed"
+                 and receipt_result.get("status") == "observed"
+                 and receipt_result.get("request_id") == "morning-" + metadata["date"].replace("-", "") + "-r1",
+                 "Independent receipt does not cover the frozen run")
+        key, digest = receipt_result.get("original_command_id"), receipt_result.get("original_grant_receipt_sha256")
+        _require(isinstance(key, str) and key not in authoritative_grants
+                 and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest),
+                 "Independent grant receipt identity required")
+        original_hash, original = receipt_result.get("original_hash"), receipt_result.get("original_result")
+        _require(isinstance(original_hash, str) and re.fullmatch(r"[a-f0-9]{64}", original_hash)
+                 and isinstance(original, dict) and original.get("command_sha256") == original_hash
+                 and original.get("command_id") == key and original.get("dispatch_granted") is False
+                 and original.get("request_id") == receipt_result["request_id"],
+                 "Independent receipt original command binding required")
+        authoritative_grants[key] = (digest, original)
     whole_edition = b"Group-Delivery: complete_six_topics_v1" in audit_prompt.splitlines()
     require_complete_first = whole_edition or metadata["date"] >= "2026-11-19"
     frozen_cap = whole_edition and layered_budget and b"Evidence-Package: whole_edition_32mb_v1" in audit_prompt.splitlines()
@@ -500,7 +631,7 @@ def _validate_audit(directory, edition_migration=None):
             artifact_input = source_identity(result.get("url"))["hash"] if isinstance(result, dict) else None
         except ValueError as exc:
             raise BriefError("Unsupported source URL identity") from exc
-        _require(isinstance(result, dict) and set(result) - {"grant_receipt_sha256"} == {"schema_version", "request_id", "operation_id", "url",
+        _require(isinstance(result, dict) and set(result) - {"grant_receipt_sha256", "grant_transport"} == {"schema_version", "request_id", "operation_id", "url",
                      "input_sha256", "status", "dispatch_started", "source_requests", "elapsed_seconds", "reserved_seconds",
                      "observation_sha256", "grant_command_id", "grant_receipt_ts"}
                  and result.get("schema_version") == "source_not_dispatched_v1"
@@ -535,15 +666,53 @@ def _validate_audit(directory, edition_migration=None):
                  and re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", result["grant_command_id"]),
                  "Not-dispatched grant identity required")
         deadline = float(receipt) + 60
+        direct = result.get("grant_transport") == "t4_direct_control_v1"
+        _require((not direct_transport and "grant_transport" not in result)
+                 or (direct_transport and direct and "grant_receipt_sha256" in result),
+                 "Not-dispatched evidence must match the frozen audit transport")
         if "grant_receipt_sha256" in result:
             grant_sha = result["grant_receipt_sha256"]
             _require(isinstance(grant_sha, str) and re.fullmatch(r"[a-f0-9]{64}", grant_sha),
                      "Not-dispatched grant receipt fingerprint required")
             raw = read(f"stage_artifacts/{grant_sha}.json", MAX_PACKAGE_BYTES)
             prefix = b"!ai-research control-receipt "
-            _require(hashlib.sha256(raw).hexdigest() == grant_sha and raw.startswith(prefix),
-                     "Not-dispatched grant receipt fingerprint or prefix mismatch")
-            grant = _json(raw[len(prefix):], "original grant receipt")
+            _require(hashlib.sha256(raw).hexdigest() == grant_sha,
+                     "Not-dispatched grant receipt fingerprint mismatch")
+            if direct:
+                proof = authoritative_grants.get(result["grant_command_id"])
+                _require(proof is not None and proof[0] == grant_sha,
+                         "Original grant bytes differ from the independently read T4 receipt")
+                if operation_id in timing_status:
+                    grant_run = proof[1].get("run")
+                    _require(isinstance(grant_run, dict)
+                             and (grant_run.get("plan_hash"), grant_run.get("inputs_hash")) == timing_head[:2],
+                             "Retained timing status and original grant must share their frozen plan and inputs")
+                _require(raw.startswith(b"{") and raw.endswith(b"}\n") and b"\x00" not in raw
+                         and raw.count(b"\n") == 1 and b"\r" not in raw,
+                         "Typed direct grant requires its original UTF-8 wire bytes")
+                try:
+                    envelope = _json(raw.decode("utf-8"), "direct original grant receipt")
+                    compact = (json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                    _require(raw == compact, "Typed direct grant requires its original compact wire bytes")
+                except UnicodeError as exc:
+                    raise BriefError("Typed direct grant requires UTF-8") from exc
+                _require(isinstance(envelope, dict) and set(envelope) == {"type", "result"}
+                         and envelope.get("type") == "control_observed" and isinstance(envelope.get("result"), dict),
+                         "Typed direct grant envelope required")
+                grant = envelope["result"]
+                _require(proof[1] == {**grant, "dispatch_granted": False},
+                         "Independently read T4 result differs from the archived grant")
+                grant_meta = grant.get("direct_grant")
+                _require(isinstance(grant_meta, dict) and grant_meta.get("transport") == "t4_direct_control_v1"
+                         and grant_meta.get("issued_at") == receipt
+                         and type(grant_meta.get("dispatch_deadline_ms")) is int
+                         and float(receipt) * 1000 <= grant_meta["dispatch_deadline_ms"] < 10**16,
+                         "Typed direct grant time differs")
+                deadline = min(deadline, grant_meta["dispatch_deadline_ms"] / 1000)
+                used_grant_receipts.add(result["grant_command_id"])
+            else:
+                _require(raw.startswith(prefix), "Original Slack grant receipt prefix mismatch")
+                grant = _json(raw[len(prefix):], "original grant receipt")
             _require(isinstance(grant, dict) and grant.get("request_id") == expected_request
                      and grant.get("command_id") == result["grant_command_id"]
                      and grant.get("dispatch_granted") is True
@@ -685,12 +854,16 @@ def _validate_audit(directory, edition_migration=None):
                                  and attempt["checkpoint_sha256"] == previous["result_sha256"],
                                  "Model recovery must retain the preceding result checkpoint")
             _require(known <= run_elapsed + LAYERED_TIME_TOLERANCE, "Known sequential attempt durations exceed the run interval")
-            if elapsed is not None:
-                _require(all(a["elapsed_seconds"] is not None for a in attempts),
-                         "Known aggregate duration requires complete per-attempt timing; retain and reconcile the known timing evidence")
-                _require(elapsed + LAYERED_TIME_TOLERANCE >= known, "Cumulative duration is less than retained attempts")
-                if kind == "model":
-                    _require(abs(elapsed - known) <= LAYERED_TIME_TOLERANCE, "Model cumulative duration must equal retained attempt durations")
+            if timing_status and kind == "source" and elapsed is not None and any(
+                    attempt["elapsed_seconds"] is None for attempt in attempts):
+                proofs = _retained_timing_subtotal(record, timing_status, cancelled_observations)
+                _require(record["id"] not in timing_subtotals, "Duplicate retained timing source")
+                timing_subtotals[record["id"]] = (record, proofs)
+                warnings.append({"code": "timing_unavailable", "path": f"sources[{index}].elapsed_seconds"})
+            else:
+                _validate_attempt_aggregate(elapsed, attempts, known)
+            if elapsed is not None and kind == "model":
+                _require(abs(elapsed - known) <= LAYERED_TIME_TOLERANCE, "Model cumulative duration must equal retained attempt durations")
             if kind == "model" and any(seconds > cap + LAYERED_TIME_TOLERANCE for seconds in charged_seconds_by_round.values()):
                 blockers.append("model_budget_exceeded")
             if any(count > limits[f"{kind}_attempts"] for count in charged_attempts.values()):
@@ -736,6 +909,7 @@ def _validate_audit(directory, edition_migration=None):
         elif source["content_sha256"] is not None:
             source_text.register(source, f"evidence/{identity}.txt")
 
+    _require(set(authoritative_grants) == used_grant_receipts, "Unused independent direct grant receipt")
     if previous_metadata is not None:
         for prior in previous_metadata["sources"]:
             if any(a["status"] == "not_dispatched" for a in sources[prior["id"]]["attempt_records"]):
@@ -979,9 +1153,10 @@ def _validate_audit(directory, edition_migration=None):
         blockers.append("model_stage_missing")
 
     first_edition = previous_report is None and require_complete_first
+    timing_provenance = None
     if first_edition:
         research = calls.get("research")
-        handoff, snapshot = _settled_research(research, read)
+        handoff, snapshot, snapshot_sha = _settled_research(research, read)
         for source in sources.values():
             if "archive_followup" in source:
                 require_uncited(source, snapshot.get("checks"), snapshot.get("candidates"), snapshot.get("discovery"),
@@ -1003,6 +1178,27 @@ def _validate_audit(directory, edition_migration=None):
             checks, discovery = snapshot["checks"], snapshot.get("discovery", {})
             _require(isinstance(checks, dict) and isinstance(discovery, dict) and isinstance(originals, list)
                      and all(isinstance(item, dict) for item in checks.values()), "Invalid settled topic evidence")
+            if timing_subtotals:
+                attempt = research["attempt_records"][-1]
+                used = {proof["operation_id"] for _, proofs in timing_subtotals.values() for proof in proofs}
+                matching = [(key, op, receipt_sha) for key, (op, receipt_sha) in timing_status.items()
+                            if op.get("kind") == "model" and op.get("operation_key") == "research"
+                            and op["result_file"] == attempt["result_sha256"] and op.get("input_hash") == attempt["input_sha256"]
+                            and op.get("reserved_seconds") == attempt["reserved_seconds"]
+                            and op.get("elapsed_seconds") == attempt["elapsed_seconds"]]
+                _require(len(matching) == 1 and used | {matching[0][0]} == set(timing_status)
+                         and all(sum(original == record for original in originals) == 1
+                                 for record, _ in timing_subtotals.values()),
+                         "Retained timing must match exactly the original settled Research snapshot and native operations")
+                _, op, receipt_sha = matching[0]
+                timing_provenance = {
+                    "schema_version": "settled_timing_subtotal_v1", "findings_sha256": snapshot_sha,
+                    "research_result_sha256": op["result_file"], "research_archive_sha256": op["result_archive"],
+                    "research_status_sha256": receipt_sha,
+                    "sources": [{"source_id": key, "measured_subtotal_seconds": record["elapsed_seconds"],
+                                 "total_elapsed_seconds": None, "retained_reservations": proofs}
+                                for key, (record, proofs) in timing_subtotals.items()],
+                }
             settled_checks = {key: dict(item) for key, item in checks.items()}
             for item in settled_checks.values():
                 if "detail" in item:
@@ -1259,6 +1455,9 @@ def _validate_audit(directory, edition_migration=None):
             "readiness": "blocked" if blockers else ("partial" if coverage_gaps else ("ready" if selected_count else "zero_items")),
             "blockers": sorted(set(blockers)), "candidate_count": len(by_event), "selected_count": selected_count,
             "status_entry_count": len(status_entries), "delivery_allowed": False}
+    _require(not timing_status or timing_provenance is not None, "Unused or unbound retained timing status pages")
+    if timing_provenance is not None:
+        result["retained_timing_compatibility"] = timing_provenance
     if metadata["schema_version"] != "1.0":
         # 摘要只含固定字段路径，不回显私有解释、来源地址或正文。
         result.update(warnings=warnings, budget_unknown=any(w["code"] == "timing_unavailable" for w in warnings))

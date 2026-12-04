@@ -1,0 +1,97 @@
+from base64 import b64encode
+from hashlib import sha256
+import json
+import unittest
+
+from ai_brief.editor_review_binding import bind_editor_review, _validate_publication_bundle
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True).encode()
+
+
+def meta(data):
+    return {"sha256": sha256(data).hexdigest(), "bytes": len(data)}
+
+
+class EditorReviewBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.grant = {"request_id": "morning-20261204-r1", "operation_id": "editor-op",
+                      "epoch": 2, "grant_revision": 37, "input_sha256": "a" * 64,
+                      "grant_command_id": "reserve", "audit_thread_id": "fixed-audit-role",
+                      "started_at": "2026-12-04T07:00:00+08:00", "deadline": "2026-12-04T07:15:00+08:00"}
+        self.bundle, self.draft = b"bundle v2", b"draft v2"
+        self.files = {"reports/date/articles/one.md": b"corrected capacity",
+                      "reports/date/assets/overview.png": b"corrected labels"}
+        members = [{"publication_path": path, **meta(data)} for path, data in self.files.items()]
+        self.request = {"request_id": self.grant["request_id"], "operation_id": self.grant["operation_id"],
+                        "stage": "editor", "independent_role": self.grant["audit_thread_id"],
+                        "review_type": "in_stage_independent_fact_check", "bundle": meta(self.bundle),
+                        "draft": meta(self.draft), "files": members}
+        self.signoff = {"request_id": self.grant["request_id"], "editor_operation_id": self.grant["operation_id"],
+                        "editor_grant": dict(self.grant), "type": self.request["review_type"],
+                        "decision": "facts_approved", "signed_at": "2026-12-03T23:10:00Z",
+                        "exact_candidate": {"editor-review-request.json": meta(encode(self.request)),
+                                            "ai-brief-bundle.json": meta(self.bundle), "draft.json": meta(self.draft)},
+                        "publication_members": members}
+
+    def bind(self, **changes):
+        args = {"grant": self.grant, "review_request_bytes": encode(self.request),
+                "signoff_bytes": encode(self.signoff), "bundle": self.bundle, "draft": self.draft,
+                "files": self.files}
+        return bind_editor_review(**(args | changes))
+
+    def test_exact_approved_revision(self):
+        self.assertEqual(self.bind(), meta(encode(self.signoff))["sha256"])
+
+    def test_stale_signoff_cannot_follow_new_draft_or_poster(self):
+        with self.assertRaisesRegex(ValueError, "does not match final draft"):
+            self.bind(draft=b"draft v3")
+        with self.assertRaisesRegex(ValueError, "does not match final publication files"):
+            self.bind(files=self.files | {"reports/date/assets/overview.png": b"old labels"})
+
+    def test_feedback_is_not_approval_and_a_different_operation_cannot_reuse_approval(self):
+        with self.assertRaisesRegex(ValueError, "approval is required"):
+            self.bind(signoff_bytes=encode(self.signoff | {"decision": "changes_requested"}))
+        with self.assertRaisesRegex(ValueError, "active Editor operation"):
+            self.bind(grant=self.grant | {"grant_revision": 38})
+        with self.assertRaisesRegex(ValueError, "active Editor operation"):
+            self.bind(grant=self.grant | {"audit_thread_id": "other-role"})
+
+    def test_approved_hash_does_not_validate_a_different_request_or_an_expired_window(self):
+        with self.assertRaisesRegex(ValueError, "different review request"):
+            self.bind(review_request_bytes=encode(self.request) + b" ")
+        with self.assertRaisesRegex(ValueError, "outside the original"):
+            self.bind(signoff_bytes=encode(self.signoff | {"signed_at": self.grant["deadline"]}))
+
+
+class PublicationBundleTests(unittest.TestCase):
+    def check(self, files, *, bundle=None, draft=b"approved"):
+        date, request = "2026-12-04", "morning-20261204-r1"
+        if bundle is None:
+            members = [{"path": path, "sha256": meta(raw)["sha256"], "base64": b64encode(raw).decode()}
+                       for path, raw in files.items()]
+            bundle = encode({"schema_version": "1.0", "request_id": request,
+                             "repository": "sfcloud-ai/ai-infra-reports", "files": members})
+        _validate_publication_bundle(bundle, draft, files, date, request)
+
+    def test_stable_and_legacy_r1_layouts(self):
+        for version in ("", "r1/"):
+            prefix = "reports/2026-12-04/" + version
+            self.check({prefix+"report.json": b"approved", prefix+"articles/gpu.md": b"evidence"})
+
+    def test_noncanonical_mixed_and_stale_signed_members(self):
+        prefix = "reports/2026-12-04/"
+        with self.assertRaisesRegex(ValueError, "path"):
+            self.check({prefix+"report.json": b"approved", prefix+"articles/with space.md": b"evidence"})
+        with self.assertRaisesRegex(ValueError, "signed publication files"):
+            self.check({prefix+"r1/report.json": b"approved", prefix+"articles/gpu.md": b"evidence"})
+        with self.assertRaisesRegex(ValueError, "signed publication files"):
+            self.check({prefix+"report.json": b"old revision"})
+        for root in (b"null", b"[]"):
+            with self.assertRaisesRegex(ValueError, "identity"):
+                self.check({}, bundle=root)
+
+
+if __name__ == "__main__":
+    unittest.main()

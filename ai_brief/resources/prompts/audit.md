@@ -1,6 +1,17 @@
 # 真实晨报私有审计包 v1.4
 
-编辑首次交来完整私稿时即可逐篇预审事实。对照原始来源核对每条技术断言的适用版本、条件、执行时机及例外，并核对文章卡片、摘要、图中文字和替代文本。把异议连同具体文件、原文位置和适用边界立即交还仍在工作的编辑。复核变更后的文件，为事实通过的整套文件记录摘要值。交付角色随后按已结算的编辑结果运行正式审计。
+
+## T4 直连生产路由
+
+Delivery-Transport: t4_direct_v1
+
+Direct audit: read the expected audit.md SHA-256 from the original pinned launch inputs, outside the evidence directory, and pass it as --expected-audit-prompt-sha256 on every run. Direct cancellation audit: query T4 command-receipt once per distinct grant_command_id referenced by a not_dispatched source attempt, and never for successful-only grants. Pass those untouched control_observed responses through --grant-receipt outside the evidence directory. Match its original_grant_receipt_sha256 with the archived evidence. Do not create a replacement receipt or include private records in the public bundle.
+
+仅在当期启动清单固定新版 T4 直连时，遵循已冻结的 delivery.md 中“T4 直连生产路由”；本节只覆盖旧传输方式，不改变取证、预算、审计和送达标准。
+
+区分两次审核：Editor 操作仍开放时独立核对完整草稿，并签核匹配最终材料的哈希；Editor 结算后，使用原账本、正式规则和同一候选做正式审核。审计证据与候选原包绑定后直传 T4，交原 Delivery；不发企微。 直连期结算后的正式审核由 Audit 负责；候选或材料变动后重新审计，已经通过且输入未变时复用结果；Delivery 只核对已归档的正式结果。
+
+编辑首次交来完整私稿时即可逐篇预审事实。对照原始来源核对每条技术断言的适用版本、条件、执行时机及例外，并核对文章卡片、摘要、图中文字和替代文本。把异议连同具体文件、原文位置和适用边界立即交还仍在工作的编辑。复核变更后的文件，为事实通过的整套文件记录摘要值。Audit 随后按已结算的编辑结果运行正式审计，Delivery 只核对审计回执。
 
 ## 当前跨仓发现合同（下一新期）
 
@@ -129,7 +140,11 @@ v1.0、v1.1 保持原覆盖门槛。只有任务明确采用“发布已核实�
 
 在已安装同一版本项目及锁定依赖的 Linux 环境运行：
 
-`ai-brief audit-research /absolute/private/task-directory`
+`ai-brief audit-research /absolute/private/task-directory --expected-audit-prompt-sha256 <frozen-launch-audit-sha256>`
+
+从独立冻结的启动输入取 SHA。若有直连的未执行授权，逐条追加 `--grant-receipt /absolute/private/receipt.json`，文件从 T4 读回，保存在包外。
+
+验证没有独立摘要的旧 Slack 留档时，单独运行 `ai-brief audit-research /absolute/private/task-directory --historical-unpinned`。
 
 该命令只读文件、不联网、不发消息、不写投递账本。返回摘要不包含证据正文或模型信息：
 

@@ -861,12 +861,21 @@ class ModelContinuationAuditTests(LayeredBudgetTests):
             self.validate_only_continuation(expected_plan_hash="b"*64)
 
     def test_research_continues_from_the_original_nested_settlement(self):
+        self.check_original_nested_settlement(direct=False)
+
+    def test_research_continues_from_an_unlabeled_direct_get(self):
+        self.check_original_nested_settlement(direct=True)
+
+    def check_original_nested_settlement(self, *, direct):
         self.continuation(previous_status="partial")
         oid = str(uuid4())
         body = {"bytes": 3, "sha256": hashlib.sha256(b"old").hexdigest()}
         row = dict(operation_id=oid, source_id="old", url="https://example.org/old",
                    input_sha256=source_identity("https://example.org/old")["hash"], status="ok", elapsed_seconds=2, artifacts={"response.body.bin": body})
-        raw = encoded(dict(row, request_id=self.request, content_sha256=body["sha256"]))
+        if direct:
+            del row["source_id"]
+        transport = {"transport": "node_https_v1"} if direct else {}
+        raw = encoded(dict(row, request_id=self.request, content_sha256=body["sha256"], **transport))
         row["raw_result"] = dict(bytes=len(raw), sha256=self.artifact(raw))
         args = dict(operation_id=oid, archive_sha256="2"*64, file_sha256=row["raw_result"]["sha256"],
                     outcome="acknowledged", elapsed_seconds=2)
@@ -885,7 +894,7 @@ class ModelContinuationAuditTests(LayeredBudgetTests):
         empty = hashlib.sha256(b"").hexdigest()
         failure = dict(request_id=self.request, operation_id=failed_id, input_sha256=failed_input["hash"],
                        url=failed_input["value"]["url"], status="failed", elapsed_seconds=2, error="TLS", content_sha256=empty,
-                       dispatch_started=True, attempts_in_this_operation=1, curl_exit_code=35, http_status=0)
+                       dispatch_started=True, attempts_in_this_operation=1, transport="node_https_v1", transport_exit_code=1, http_status=0)
         failure_sha = self.js(failure)
         self.reserve(failed_id, "source", failed_input["hash"], failed_input["hash"], failed_input["value"], 10, 6)
         self.settle(failed_id, failure_sha, 2, 7)
@@ -897,6 +906,12 @@ class ModelContinuationAuditTests(LayeredBudgetTests):
         self.payload["sources"].append(dict(operation_id=failed_id, result_sha256=failure_sha, body_sha256=empty, status="failed"))
         self.refresh_manifest()
         self.assertTrue(self.validate_only_continuation())
+        if direct:
+            row["source_id"] = "fabricated"
+            self.refresh_prior_input()
+            with self.assertRaisesRegex(BriefError, "original settled research source"):
+                self.validate_only_continuation()
+            del row["source_id"]
         row["artifacts"]["response.body.bin"] = dict(body, bytes=4)
         self.refresh_prior_input()
         with self.assertRaisesRegex(BriefError, "original settled research source"):

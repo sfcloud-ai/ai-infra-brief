@@ -7,6 +7,7 @@ from .contracts import RESOURCE_ROOT
 from .pipeline import TZ, run, simulate_delivery
 from .storage import BriefError, json_text
 from .research_audit import validate_audit
+from .research_preflight import preflight_research
 from .source_followup import PreflightError, source_followup
 
 
@@ -27,6 +28,18 @@ def main(argv=None):
     audit = commands.add_parser("audit-research", help="Validate a PRIVATE live research package; never publish or send")
     audit.add_argument("directory", type=Path)
     audit.add_argument("--edition-migration", type=Path, help="Exact private Publisher migration receipt for this frozen edition")
+    audit.add_argument("--grant-receipt", type=Path, action="append", default=[],
+                       help="Independently read T4 control receipt outside the package; repeat per direct cancellation grant")
+    audit.add_argument("--retained-timing-status", type=Path, action="append", default=[],
+                       help="Independent T4 status page for the settled Research or a retained zero-dispatch reservation")
+    audit.add_argument("--expected-audit-prompt-sha256", help="Audit prompt digest from the independent frozen launch inputs")
+    audit.add_argument("--historical-unpinned", action="store_true", help="Explicitly verify a private historical Slack fixture")
+    preflight = commands.add_parser("preflight-research", help="Validate frozen Research input and optional private stage output")
+    preflight.add_argument("input", type=Path)
+    preflight.add_argument("--payload", type=Path)
+    preflight.add_argument("--result", type=Path)
+    preflight.add_argument("--findings", type=Path)
+    preflight.add_argument("--for-editor", action="store_true", help="Require attempted coverage before first-edition editing")
     sources = commands.add_parser("source-followup", help="Plan the next source batch from retained native receipts")
     sources.add_argument("ledger", type=Path)
     sources.add_argument("operations", type=Path)
@@ -37,7 +50,13 @@ def main(argv=None):
             result = run(args.state_dir, args.fixture, as_of=args.as_of, requested_date=args.date,
                          allow_backfill=args.allow_backfill, adapter=args.adapter, history_dir=args.history_dir)
         elif args.command == "audit-research":
-            result = validate_audit(args.directory, edition_migration=args.edition_migration)
+            result = validate_audit(args.directory, edition_migration=args.edition_migration, grant_receipts=args.grant_receipt,
+                                    expected_audit_prompt_sha256=args.expected_audit_prompt_sha256,
+                                    retained_timing_status=args.retained_timing_status,
+                                    historical_unpinned=args.historical_unpinned)
+        elif args.command == "preflight-research":
+            result = preflight_research(args.input, payload=args.payload, result=args.result, findings=args.findings,
+                                        for_editor=args.for_editor)
         elif args.command == "source-followup":
             result = source_followup(args.ledger, args.operations, args.since)
         else:
