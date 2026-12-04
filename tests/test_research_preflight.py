@@ -160,6 +160,19 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         findings, result = self.result_files(self.snapshot, digest)
         self.assertEqual(preflight_research(frozen, source_artifacts=self.root, result=result,
                                             findings=findings)["preflight"], "snapshot")
+        oversized = deepcopy(rows[0])
+        raw = json.loads((self.root / (oversized["raw_result"]["sha256"] + ".json")).read_bytes())
+        command_path = self.root / (oversized["settlement"]["original_command"]["sha256"] + ".json")
+        command = json.loads(command_path.read_bytes())
+        oversized["elapsed_seconds"] = raw["elapsed_seconds"] = command["args"]["elapsed_seconds"] = 10**309
+        result_hash = self.artifact(raw)
+        command["args"]["file_sha256"] = result_hash
+        oversized["raw_result"] = dict(sha256=result_hash, bytes=len(json.dumps(raw).encode()))
+        oversized["settlement"].update(result_sha256=result_hash,
+                                        original_command=dict(sha256=self.artifact(command), bytes=len(json.dumps(command).encode())))
+        bad, _ = self.write("nested-oversized.json", dict(request_id=REQUEST, stage="research", sources=[oversized]))
+        with self.assertRaisesRegex(BriefError, "original settled research source differs"):
+            preflight_research(bad, source_artifacts=self.root)
         record = self.root / (rows[0]["raw_result"]["sha256"] + ".json")
         record.write_bytes(record.read_bytes() + b" ")
         with self.assertRaisesRegex(BriefError, "artifact fingerprint mismatch"):

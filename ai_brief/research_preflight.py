@@ -3,7 +3,6 @@
 from collections import Counter
 import hashlib
 import re
-from sys import float_info
 
 from jsonschema import Draft202012Validator
 
@@ -11,7 +10,7 @@ from .contracts import RESOURCE_ROOT, validate, validate_schema
 from .coverage import source_matches
 from .discovery import CHECKS, CONTRACT, executed_source_status
 from .research_audit import MAX_PACKAGE_BYTES, _json, _require, _validate_attempt_aggregate
-from .research_continuation import SHA, UUID, settled_research_input, validate_stage_input
+from .research_continuation import SHA, UUID, settled_research_input, valid_source_duration, validate_stage_input
 from .source_identity import source_identity
 from .storage import BriefError, read_json
 
@@ -94,10 +93,6 @@ def _continuation_payload(document, payload):
     return staged
 
 
-def _source_duration(value):
-    return type(value) in (int, float) and 0 <= value <= float_info.max
-
-
 def _project_source_results(document, request, directory):
     def blob(digest):
         return _source_artifact(directory, digest)
@@ -108,7 +103,7 @@ def _project_source_results(document, request, directory):
     for row in projected["sources"]:
         if "elapsed_seconds" in row:
             elapsed = row["elapsed_seconds"]
-            _require(_source_duration(elapsed),
+            _require(valid_source_duration(elapsed),
                      "Frozen source timing must be a nonnegative number")
         if "result_sha256" not in row and {"url", "status", "elapsed_seconds"} <= row.keys():
             try:
@@ -124,7 +119,7 @@ def _project_source_results(document, request, directory):
         _require(isinstance(raw, dict) and isinstance(operation, str) and UUID.fullmatch(operation)
                  and raw.get("request_id") == request and raw.get("operation_id") == operation
                  and raw.get("status") in ("ok", "failed", "timeout")
-                 and _source_duration(raw.get("elapsed_seconds"))
+                 and valid_source_duration(raw.get("elapsed_seconds"))
                  and raw.get("content_sha256", raw.get("body_sha256")) == row["body_sha256"]
                  and all(key not in row or row[key] == raw.get(key) for key in ("status", "elapsed_seconds", "input_sha256")),
                  "Frozen source operation and result differ")

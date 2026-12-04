@@ -2,8 +2,8 @@
 
 import hashlib
 import json
-import math
 import re
+from sys import float_info
 
 from .storage import BriefError
 from .source_identity import source_identity, UnsupportedURL
@@ -12,6 +12,10 @@ from .source_identity import source_identity, UnsupportedURL
 MAX_BYTES = 20_000_000
 SHA = re.compile(r"[a-f0-9]{64}")
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+
+
+def valid_source_duration(value):
+    return type(value) in (int, float) and 0 <= value <= float_info.max
 
 
 def validate_stage_input(document, request, stage, need):
@@ -82,9 +86,8 @@ def settled_research_input(document, request, blob, need):
               and label_matches
               and all(key in row and key in receipt and row[key] == receipt[key]
                       for key in ("operation_id", "url", "input_sha256", "status", "elapsed_seconds"))
-              and row["status"] in ("ok", "failed", "timeout") and type(row["elapsed_seconds"]) in (int, float)
-              and math.isfinite(row["elapsed_seconds"]) and row["elapsed_seconds"] >= 0
-              and type(receipt["elapsed_seconds"]) in (int, float)
+              and row["status"] in ("ok", "failed", "timeout") and valid_source_duration(row["elapsed_seconds"])
+              and valid_source_duration(receipt["elapsed_seconds"])
               and identity is not None and row["input_sha256"] == identity
               and isinstance(body, dict) and isinstance(raw_body, dict) and isinstance(body.get("sha256"), str)
               and SHA.fullmatch(body["sha256"]) and body["sha256"] == raw_body.get("sha256") == receipt.get("content_sha256")
@@ -93,7 +96,7 @@ def settled_research_input(document, request, blob, need):
               and isinstance(command.get("command_id"), str) and UUID.fullmatch(command["command_id"])
               and command.get("action") == "settle" and command.get("request_id") == request and isinstance(args, dict)
               and args.get("operation_id") == oid and args.get("outcome") == "acknowledged"
-              and type(args.get("elapsed_seconds")) in (int, float) and args["elapsed_seconds"] == row["elapsed_seconds"]
+              and valid_source_duration(args.get("elapsed_seconds")) and args["elapsed_seconds"] == row["elapsed_seconds"]
               and isinstance(settlement.get("archive_sha256"), str) and SHA.fullmatch(settlement["archive_sha256"])
               and args.get("archive_sha256") == settlement["archive_sha256"]
               and args.get("file_sha256") == settlement.get("result_sha256") == row["raw_result"]["sha256"])
