@@ -46,7 +46,8 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
                    content_sha256=row["body_sha256"])
         result_hash = self.artifact(raw)
         prior_operation = "11111111-1111-4111-8111-111111111111"
-        prior_input = self.artifact(dict(request_id=REQUEST, stage="research", sources=self.source_rows[1:]))
+        earlier = {**self.source_rows[1], "operation_id": "33333333-3333-4333-8333-333333333333"}
+        prior_input = self.artifact(dict(request_id=REQUEST, stage="research", sources=[earlier, *self.source_rows[2:]]))
         checkpoint = self.artifact(dict(request_id=REQUEST, stage="research", operation_id=prior_operation,
                                         stage_status="partial", input_sha256=prior_input))
         binding = dict(previous_operation_id=prior_operation, checkpoint_archive_sha256="a"*64,
@@ -66,6 +67,12 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         findings, result = self.result_files(self.snapshot, hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertEqual(preflight_research(path, payload=payload, source_artifacts=self.root,
                                             findings=findings, result=result)["preflight"], "snapshot")
+        changed_prior, changed_sha = self.write("changed-prior.json", {**original, "sources": [
+            compact, {**earlier, "url": "https://example.org/changed-source"},
+        ]})
+        changed_manifest, _ = self.write("changed-prior-manifest.json", {**manifest, "payload_sha256": changed_sha})
+        with self.assertRaisesRegex(BriefError, "changed a retained source operation"):
+            preflight_research(changed_manifest, payload=changed_prior, source_artifacts=self.root)
         _, bad_digest = self.write("payload-bad.json", {**original, "continuation": {}})
         wrong, _ = self.write("manifest-bad.json", {**manifest, "payload_sha256": bad_digest})
         with self.assertRaisesRegex(BriefError, "checkpoint and evidence binding"):
@@ -85,10 +92,11 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         (self.root / (digest + ".json")).write_bytes(raw)
         return digest
 
-    def test_body_only_reserve_and_compact_status_and_url_projection(self):
+    def test_body_only_rejected_before_reserve_and_compact_status_and_url_projection(self):
         prior, _ = self.write("body-only.json", dict(request_id=REQUEST, stage="research",
                                 sources=[dict(body_sha256="b"*64)]))
-        self.assertEqual(preflight_research(prior)["preflight"], "input")
+        with self.assertRaisesRegex(BriefError, "Frozen source needs URL, status and timing"):
+            preflight_research(prior)
         identity = source_identity("https://example.org/source?a=2&b=3")["hash"]
         operation = "22222222-2222-4222-8222-222222222222"
         valid = dict(request_id=REQUEST, operation_id=operation, url="https://example.org:443/source?b=3&a=2",

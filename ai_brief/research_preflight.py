@@ -94,7 +94,7 @@ def _continuation_payload(document, payload):
     return staged
 
 
-def _project_source_results(document, request, directory, *, allow_body_only=False):
+def _project_source_results(document, request, directory):
     def blob(digest):
         return _source_artifact(directory, digest)
 
@@ -102,12 +102,10 @@ def _project_source_results(document, request, directory, *, allow_body_only=Fal
     validate_stage_input(projected, request, "research", _require)
     sources = []
     for row in projected["sources"]:
-        if allow_body_only and row.keys() == {"body_sha256"} and isinstance(row["body_sha256"], str):
-            sources.append(row)
-            continue
         if {"url", "status", "elapsed_seconds"} <= row.keys():
             sources.append(row)
             continue
+        _require("result_sha256" in row, "Frozen source needs URL, status and timing or an original source result")
         raw = _json(blob(row.get("result_sha256")), "retained source result")
         operation = row.get("operation_id")
         _require(isinstance(raw, dict) and isinstance(operation, str) and UUID.fullmatch(operation)
@@ -154,7 +152,12 @@ def _prior_source_inventory(manifest, payload, directory):
     for row in payload["sources"]:
         if row.get("operation_id") in prior_by_operation:
             before = prior_by_operation[row["operation_id"]]
-            _require(all(row.get(k) == before.get(k) for k in ("status", "elapsed_seconds", "body_sha256", "result_sha256", "input_sha256")),
+            try:
+                same_url = source_identity(row["url"])["hash"] == source_identity(before["url"])["hash"]
+            except ValueError as exc:
+                raise BriefError("Frozen source result URL is unsupported") from exc
+            _require(same_url and all(row.get(k) == before.get(k)
+                                     for k in ("status", "elapsed_seconds", "body_sha256", "result_sha256", "input_sha256")),
                      "Research continuation changed a retained source operation")
         key = identity(row)
         if remaining[key]:
@@ -174,7 +177,7 @@ def preflight_research(input_path, *, payload=None, result=None, findings=None, 
     else:
         _require(payload is None, "Unexpected research payload")
         staged_input = document
-    staged_input = _project_source_results(staged_input, request, source_artifacts, allow_body_only=result is None and payload is None)
+    staged_input = _project_source_results(staged_input, request, source_artifacts)
     if payload is not None:
         for item in document["added_evidence"]:
             operation, result_digest, archive = (item[k] for k in ("operation_id", "file_sha256", "archive_sha256"))

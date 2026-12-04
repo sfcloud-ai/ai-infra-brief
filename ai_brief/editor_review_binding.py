@@ -115,10 +115,13 @@ def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, st
              "stage result is outside the original Editor budget")
     start_record = json.loads(stage_start)
     _validate_operation_clock(grant, start_record, result, start, finish, elapsed)
-    if isinstance(start_record, dict) and start_record.get("clock") == "node_hrtime_v1":
-        timing = json.loads(stage_finish) if stage_finish is not None else None
+    if stage_finish is not None or start_record.get("clock") == "node_hrtime_v1":
+        try:
+            timing = json.loads(stage_finish) if stage_finish is not None else None
+        except (ValueError, UnicodeError):
+            timing = None
         _require(isinstance(timing, dict) and timing.get("stage_start_sha256") == _digest(stage_start)[0]
-                 and all(key in timing and timing[key] == result[key] for key in
+                 and all(key in timing and key in result and timing[key] == result[key] for key in
                          ("stage", "request_id", "operation_id", "end_monotonic_ns", "finished_at", "elapsed_seconds")),
                  "Editor result does not match the immutable finish sample")
     _require(result["bundle_sha256"] == _digest(bundle)[0]
