@@ -1462,6 +1462,8 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
             "readiness": "blocked" if blockers else ("partial" if coverage_gaps else ("ready" if selected_count else "zero_items")),
             "blockers": sorted(set(blockers)), "candidate_count": len(by_event), "selected_count": selected_count,
             "status_entry_count": len(status_entries), "delivery_allowed": False}
+    _require(not timing_subtotals or timing_provenance is not None,
+             "Retained source timing subtotal requires original settled Research provenance")
     _require(timing_provenance is not None or used_cancellation_status == set(timing_status),
              "Unused or unbound retained timing status pages")
     if timing_provenance is not None:
