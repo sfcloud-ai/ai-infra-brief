@@ -1165,6 +1165,29 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
     if first_edition:
         research = calls.get("research")
         handoff, snapshot, snapshot_sha = _settled_research(research, read)
+        if timing_subtotals:
+            originals = snapshot.get("sources")
+            _require(snapshot_sha is not None and isinstance(originals, list) and research["attempt_records"],
+                     "Retained source timing subtotal requires original settled Research provenance")
+            attempt = research["attempt_records"][-1]
+            matching = [(key, op, receipt_sha) for key, (op, receipt_sha) in timing_status.items()
+                        if op.get("kind") == "model" and op.get("operation_key") == "research"
+                        and op["result_file"] == attempt["result_sha256"] and op.get("input_hash") == attempt["input_sha256"]
+                        and op.get("reserved_seconds") == attempt["reserved_seconds"]
+                        and op.get("elapsed_seconds") == attempt["elapsed_seconds"]]
+            _require(len(matching) == 1 and used_cancellation_status | {matching[0][0]} == set(timing_status)
+                     and all(sum(original == record for original in originals) == 1
+                             for record, _ in timing_subtotals.values()),
+                     "Retained timing must match exactly the original settled Research snapshot and native operations")
+            _, op, receipt_sha = matching[0]
+            timing_provenance = {
+                "schema_version": "settled_timing_subtotal_v1", "findings_sha256": snapshot_sha,
+                "research_result_sha256": op["result_file"], "research_archive_sha256": op["result_archive"],
+                "research_status_sha256": receipt_sha,
+                "sources": [{"source_id": key, "measured_subtotal_seconds": record["elapsed_seconds"],
+                             "total_elapsed_seconds": None, "retained_reservations": proofs}
+                            for key, (record, proofs) in timing_subtotals.items()],
+            }
         for source in sources.values():
             if "archive_followup" in source:
                 require_uncited(source, snapshot.get("checks"), snapshot.get("candidates"), snapshot.get("discovery"),
@@ -1186,26 +1209,6 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
             checks, discovery = snapshot["checks"], snapshot.get("discovery", {})
             _require(isinstance(checks, dict) and isinstance(discovery, dict) and isinstance(originals, list)
                      and all(isinstance(item, dict) for item in checks.values()), "Invalid settled topic evidence")
-            if timing_subtotals:
-                attempt = research["attempt_records"][-1]
-                matching = [(key, op, receipt_sha) for key, (op, receipt_sha) in timing_status.items()
-                            if op.get("kind") == "model" and op.get("operation_key") == "research"
-                            and op["result_file"] == attempt["result_sha256"] and op.get("input_hash") == attempt["input_sha256"]
-                            and op.get("reserved_seconds") == attempt["reserved_seconds"]
-                            and op.get("elapsed_seconds") == attempt["elapsed_seconds"]]
-                _require(len(matching) == 1 and used_cancellation_status | {matching[0][0]} == set(timing_status)
-                         and all(sum(original == record for original in originals) == 1
-                                 for record, _ in timing_subtotals.values()),
-                         "Retained timing must match exactly the original settled Research snapshot and native operations")
-                _, op, receipt_sha = matching[0]
-                timing_provenance = {
-                    "schema_version": "settled_timing_subtotal_v1", "findings_sha256": snapshot_sha,
-                    "research_result_sha256": op["result_file"], "research_archive_sha256": op["result_archive"],
-                    "research_status_sha256": receipt_sha,
-                    "sources": [{"source_id": key, "measured_subtotal_seconds": record["elapsed_seconds"],
-                                 "total_elapsed_seconds": None, "retained_reservations": proofs}
-                                for key, (record, proofs) in timing_subtotals.items()],
-                }
             settled_checks = {key: dict(item) for key, item in checks.items()}
             for item in settled_checks.values():
                 if "detail" in item:
