@@ -94,7 +94,7 @@ def _continuation_payload(document, payload):
     return staged
 
 
-def _project_source_results(document, request, directory):
+def _project_source_results(document, request, directory, *, allow_body_only=False):
     def blob(digest):
         return _source_artifact(directory, digest)
 
@@ -102,6 +102,9 @@ def _project_source_results(document, request, directory):
     validate_stage_input(projected, request, "research", _require)
     sources = []
     for row in projected["sources"]:
+        if allow_body_only and row.keys() == {"body_sha256"} and isinstance(row["body_sha256"], str):
+            sources.append(row)
+            continue
         if {"url", "status", "elapsed_seconds"} <= row.keys():
             sources.append(row)
             continue
@@ -109,19 +112,56 @@ def _project_source_results(document, request, directory):
         operation = row.get("operation_id")
         _require(isinstance(raw, dict) and isinstance(operation, str) and UUID.fullmatch(operation)
                  and raw.get("request_id") == request and raw.get("operation_id") == operation
-                 and raw.get("status") in {"ok", "failed", "timeout"}
+                 and raw.get("status") in ("ok", "failed", "timeout")
                  and type(raw.get("elapsed_seconds")) in (int, float)
                  and math.isfinite(raw["elapsed_seconds"]) and raw["elapsed_seconds"] >= 0
                  and raw.get("content_sha256", raw.get("body_sha256")) == row["body_sha256"]
-                 and all(key not in row or row[key] == raw.get(key) for key in ("url", "status", "elapsed_seconds", "input_sha256")),
+                 and all(key not in row or row[key] == raw.get(key) for key in ("status", "elapsed_seconds", "input_sha256")),
                  "Frozen source operation and result differ")
         try:
             canonical = source_identity(raw.get("url"))["hash"]
+            same_url = "url" not in row or source_identity(row["url"])["hash"] == canonical
         except ValueError as exc:
             raise BriefError("Frozen source result URL is unsupported") from exc
-        _require(raw.get("input_sha256") == canonical, "Frozen source result identity differs")
-        sources.append({**row, **{key: raw[key] for key in ("url", "status", "elapsed_seconds", "input_sha256")}})
-    return {**projected, "sources": sources}
+        _require(same_url and raw.get("input_sha256") == canonical, "Frozen source result identity differs")
+        sources.append({**row, **{key: raw[key] for key in ("status", "elapsed_seconds", "input_sha256")},
+                        "url": row.get("url", raw["url"])})
+    normalized = {**projected, "sources": sources}
+    validate_stage_input(normalized, request, "research", _require)
+    return normalized
+
+
+def _prior_source_inventory(manifest, payload, directory):
+    checkpoint = _json(_source_artifact(directory, manifest["checkpoint_file_sha256"]), "original Research checkpoint")
+    _require(isinstance(checkpoint, dict) and checkpoint.get("request_id") == manifest["request_id"]
+             and checkpoint.get("stage") == "research"
+             and checkpoint.get("operation_id") == manifest["previous_operation_id"]
+             and checkpoint.get("stage_status", checkpoint.get("status")) in ("ok", "success", "partial"),
+             "Research continuation does not retain the previous successful checkpoint")
+    original = _json(_source_artifact(directory, checkpoint.get("input_sha256")), "original Research input")
+    _require(isinstance(original, dict), "Invalid original Research input")
+    prior = _project_source_results(original, manifest["request_id"], directory)["sources"]
+
+    def identity(row):
+        key = row.get("operation_id")
+        return ("operation", key) if key is not None else ("legacy", *(row[k] for k in ("url", "status", "elapsed_seconds", "body_sha256")))
+
+    remaining = Counter(map(identity, prior))
+    prior_by_operation = {row["operation_id"]: row for row in prior if "operation_id" in row}
+    _require(all(row["operation_id"] not in prior_by_operation for row in manifest["added_evidence"]),
+             "Research continuation added evidence was already retained by the previous operation")
+    additions = []
+    for row in payload["sources"]:
+        if row.get("operation_id") in prior_by_operation:
+            before = prior_by_operation[row["operation_id"]]
+            _require(all(row.get(k) == before.get(k) for k in ("status", "elapsed_seconds", "body_sha256", "result_sha256", "input_sha256")),
+                     "Research continuation changed a retained source operation")
+        key = identity(row)
+        if remaining[key]:
+            remaining[key] -= 1
+        else:
+            additions.append(row)
+    return {**payload, "sources": [*prior, *additions]}
 
 
 def preflight_research(input_path, *, payload=None, result=None, findings=None, for_editor=False, source_artifacts=None):
@@ -134,12 +174,22 @@ def preflight_research(input_path, *, payload=None, result=None, findings=None, 
     else:
         _require(payload is None, "Unexpected research payload")
         staged_input = document
-    staged_input = _project_source_results(staged_input, request, source_artifacts)
+    staged_input = _project_source_results(staged_input, request, source_artifacts, allow_body_only=result is None and payload is None)
     if payload is not None:
-        added = [(row["operation_id"], row["file_sha256"]) for row in document["added_evidence"]]
-        _require(all(sum((row.get("operation_id"), row.get("result_sha256")) == item
-                         for row in staged_input["sources"]) == 1 for item in added),
-                 "Research continuation evidence does not identify a retained source result")
+        for item in document["added_evidence"]:
+            operation, result_digest, archive = (item[k] for k in ("operation_id", "file_sha256", "archive_sha256"))
+            matches = [row for row in staged_input["sources"]
+                       if row.get("operation_id") == operation and row.get("result_sha256") == result_digest]
+            _require(len(matches) == 1, "Research continuation evidence does not identify a retained source result")
+            _require(source_artifacts is not None, "Research continuation requires original source settlement commands")
+            _, settlement = _read(source_artifacts / (operation + ".settle.json"), "original source settlement", DIRECT_INPUT_MAX_BYTES)
+            _require(settlement.get("request_id") == request and settlement.get("action") == "settle"
+                     and isinstance(settlement.get("args"), dict)
+                     and all(settlement["args"].get(k) == value for k, value in {
+                         "operation_id": operation, "outcome": "acknowledged", "archive_sha256": archive,
+                         "file_sha256": result_digest, "elapsed_seconds": matches[0]["elapsed_seconds"],
+                     }.items()), "Research continuation archive differs from the original source settlement")
+        staged_input = _prior_source_inventory(document, staged_input, source_artifacts)
     _require((result is None) == (findings is None), "Research result and findings must be supplied together")
     receipt = {"request_id": request, "input_sha256": input_hash, "stage": "research", "preflight": "input"}
     if result is None:

@@ -45,12 +45,19 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
                    url=row["url"], status=row["status"], elapsed_seconds=row["elapsed_seconds"],
                    content_sha256=row["body_sha256"])
         result_hash = self.artifact(raw)
-        binding = dict(previous_operation_id="11111111-1111-4111-8111-111111111111",
-                       checkpoint_archive_sha256="a"*64, checkpoint_file_sha256="b"*64,
+        prior_operation = "11111111-1111-4111-8111-111111111111"
+        prior_input = self.artifact(dict(request_id=REQUEST, stage="research", sources=self.source_rows[1:]))
+        checkpoint = self.artifact(dict(request_id=REQUEST, stage="research", operation_id=prior_operation,
+                                        stage_status="partial", input_sha256=prior_input))
+        binding = dict(previous_operation_id=prior_operation, checkpoint_archive_sha256="a"*64,
+                       checkpoint_file_sha256=checkpoint,
                        added_evidence=[dict(operation_id=operation, archive_sha256="c"*64, file_sha256=result_hash)])
+        source_settlement = dict(request_id=REQUEST, action="settle",
+                                 args=dict(operation_id=operation, outcome="acknowledged", archive_sha256="c"*64,
+                                           file_sha256=result_hash, elapsed_seconds=row["elapsed_seconds"]))
+        self.write(operation + ".settle.json", source_settlement)
         compact = dict(operation_id=operation, result_sha256=result_hash, body_sha256=row["body_sha256"])
-        original = dict(request_id=REQUEST, stage="research", sources=[compact, *self.source_rows[1:]],
-                        continuation=binding)
+        original = dict(request_id=REQUEST, stage="research", sources=[compact], continuation=binding)
         payload, digest = self.write("payload.json", original)
         manifest = dict(request_id=REQUEST, stage="research", schema_version="model_prepublication_continuation_v1",
                         payload_sha256=digest, **binding)
@@ -63,6 +70,10 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         wrong, _ = self.write("manifest-bad.json", {**manifest, "payload_sha256": bad_digest})
         with self.assertRaisesRegex(BriefError, "checkpoint and evidence binding"):
             preflight_research(wrong, payload=self.root/"payload-bad.json", source_artifacts=self.root)
+        self.write(operation + ".settle.json", {**source_settlement, "args": {
+            **source_settlement["args"], "archive_sha256": "d"*64}})
+        with self.assertRaisesRegex(BriefError, "archive differs from the original source settlement"):
+            preflight_research(path, payload=payload, source_artifacts=self.root)
         manifest = path
         payload.write_bytes(payload.read_bytes() + b" ")
         with self.assertRaisesRegex(BriefError, "fingerprint mismatch"):
@@ -73,6 +84,26 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         digest = hashlib.sha256(raw).hexdigest()
         (self.root / (digest + ".json")).write_bytes(raw)
         return digest
+
+    def test_body_only_reserve_and_compact_status_and_url_projection(self):
+        prior, _ = self.write("body-only.json", dict(request_id=REQUEST, stage="research",
+                                sources=[dict(body_sha256="b"*64)]))
+        self.assertEqual(preflight_research(prior)["preflight"], "input")
+        identity = source_identity("https://example.org/source?a=2&b=3")["hash"]
+        operation = "22222222-2222-4222-8222-222222222222"
+        valid = dict(request_id=REQUEST, operation_id=operation, url="https://example.org:443/source?b=3&a=2",
+                     input_sha256=identity, status="ok", elapsed_seconds=1, content_sha256="b"*64)
+        for overrides, error in [({}, None), ({"status": []}, "operation and result differ"),
+                                 ({"content_sha256": None}, "retain the stage input structure")]:
+            result = {**valid, **overrides}
+            row = dict(operation_id=operation, result_sha256=self.artifact(result),
+                       url="https://example.org/source?a=2&b=3", body_sha256=result["content_sha256"])
+            path, _ = self.write("compact.json", dict(request_id=REQUEST, stage="research", sources=[row]))
+            if error:
+                with self.assertRaisesRegex(BriefError, error):
+                    preflight_research(path, source_artifacts=self.root)
+            else:
+                self.assertEqual(preflight_research(path, source_artifacts=self.root)["preflight"], "input")
 
     def test_nested_native_inventory_uses_the_original_settlement(self):
         rows = []
