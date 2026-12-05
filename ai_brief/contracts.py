@@ -33,7 +33,7 @@ def validate_schema(name, data, schema, *, expose_values=True):
             details = error.validator
             if error.validator == "required" and isinstance(error.instance, dict):
                 details += " missing " + ", ".join(key for key in error.validator_value if key not in error.instance)
-            # Ignore arbitrary object keys in instance paths for private validation.
+            # 私有校验的错误只显示规则路径，避免回显用户输入中的对象键。
             schema_path = "/".join(map(str, error.absolute_schema_path))
             raise BriefError(f"{name} schema: {schema_path}: {details}")
         raise BriefError(f"{name} schema: {list(error.path)}: {error.message}")

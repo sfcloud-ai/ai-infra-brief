@@ -73,7 +73,7 @@ def _validate_signed_members(request, signoff, review_request_bytes, bundle, dra
 
 
 def audit_editor_publication(read, result_sha, draft, report_date, request_id, prompt_commit):
-    """Replay publication-byte binding from the settled Editor artifacts."""
+    """从已结算的编辑阶段原件重验发布字节。"""
     def artifact(digest):
         _require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
                  "Editor publication artifact requires its original hash")
@@ -150,8 +150,7 @@ def _validate_operation_clock(grant, start_record, result, started, finished, el
              and result.get("start_monotonic_ns") == start_ns,
              "Editor timing requires the original monotonic start and finish")
     measured = (int(end_ns) - int(start_ns)) / 1_000_000_000
-    # Monotonic time determines the charge. Wall timestamps independently
-    # bound the interval and allow for subsecond recording and clock drift.
+    # 单调时钟决定计费。本机时间独立核对区间，允许亚秒记录和时钟漂移。
     _require(measured > 0 and abs(elapsed - measured) <= 1e-6
              and abs((finished - started).total_seconds() - measured) <= 1,
              "Editor elapsed time differs from the original operation clock")
@@ -159,7 +158,7 @@ def _validate_operation_clock(grant, start_record, result, started, finished, el
 
 
 def _validate_host_clock_readback(raw, grant, stage_start, stage_finish):
-    """Validate the original clock commits read from the T4 journal."""
+    """核验从 T4 原账本独立读回的起止记录。"""
     readback = json.loads(raw) if raw is not None else {}
     operation = grant["operation_id"]
     request = grant["request_id"]
@@ -192,7 +191,7 @@ def _validate_host_clock_readback(raw, grant, stage_start, stage_finish):
 def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, stage_result,
                         *, stage_start, stage_finish=None, command_id, previous_sha256,
                         host_clock_readback=None, failed=False):
-    """Pack an approved edition or a measured hosted failure for the existing T4 settlement."""
+    """将经审核的成稿或有计时的托管失败封存给原 T4 结算入口。"""
     result = json.loads(stage_result)
     status = result.get("stage_status")
     _require(result.get("stage") == "editor" and result.get("dispatch_started") is True

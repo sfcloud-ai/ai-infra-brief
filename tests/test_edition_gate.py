@@ -47,6 +47,13 @@ class CompleteEditionTests(unittest.TestCase):
         (case.root / "prompts/audit.md").write_bytes(prompt)
         prompt_sha = hashlib.sha256(prompt).hexdigest()
         case.audit["inputs"]["prompt_hashes"]["audit.md"] = prompt_sha
+        save = case.save
+
+        def save_pinned():
+            original_audit.bind_synthetic_editor(case)
+            save()
+
+        case.save = save_pinned
         def check_pinned(*, expected=prompt_sha):
             case.save()
             return validate_audit(case.root, expected_audit_prompt_sha256=expected)
@@ -64,7 +71,7 @@ class CompleteEditionTests(unittest.TestCase):
         return case
 
     def test_audit_keeps_dotted_event_identity_and_separate_slug(self):
-        # A synthetic full-edition audit exercises the exact key shape from SuGA.
+        # 用合成整期样本核对 SuGA 的原事件键和独立文章路径。
         case = self.discovery_edition()
         case.audit["checks"]["model_serving"]["source_ids"].append("source")
         key = "arxiv-2612.06289v1-suga"

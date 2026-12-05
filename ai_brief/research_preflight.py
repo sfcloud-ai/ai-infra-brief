@@ -1,7 +1,8 @@
-"""Validate a new direct Research handoff before reservation or archival."""
+"""在预约或存档前验证直连研究交接。"""
 
 from collections import Counter, defaultdict, deque
 import hashlib
+import json
 import re
 
 from jsonschema import Draft202012Validator
@@ -21,8 +22,7 @@ FIELDS = ("sources", "checks", "discovery")
 DIRECT_INPUT_MAX_BYTES = 512 * 1024
 NATIVE_MEMBER_MAX_BYTES = 8 * 1024 * 1024
 
-# Match the Reports archive event identity contract. Publication filenames
-# keep their own strict slug grammar; no alias rewrites the archived key.
+# 事件键沿用 Reports 归档合同，发布文件继续使用独立的严格路径格式。
 REPORT_EVENT_KEY = re.compile(
     r"(?:[a-z0-9][a-z0-9-]{0,79}|arxiv-[0-9]{4}\.[0-9]{4,5}(?:v[1-9][0-9]*)?(?:-[a-z0-9]+)*)"
 )
@@ -43,8 +43,7 @@ def _read(path, label, limit=MAX_PACKAGE_BYTES):
 
 
 def _validate_snapshot(snapshot):
-    # Reuse exactly the frozen audit properties and applicable layered/discovery
-    # requirements. A draft and model ledger do not exist at Research handoff.
+    # 研究交接阶段尚未生成草稿，按冻结审计规范核对已有的研究证据。
     schema = read_json(RESOURCE_ROOT / "schemas" / "research-audit.schema.json")
     edition = {"schema_version": "1.4", "coverage_contract": CONTRACT}
     projection = {"type": "object", "required": list(FIELDS), "properties": {
@@ -176,7 +175,7 @@ def _prior_source_inventory(manifest, payload, declared_sources, directory):
     return {**payload, "sources": [*prior, *additions]}
 
 
-def _validate_native_outputs(stage_result, result_path, findings_path, findings_hash, snapshot):
+def _validate_native_outputs(stage_result, result_path, result_hash, findings_path, findings_hash, snapshot):
     operation = stage_result.get("operation_id")
     _require(isinstance(operation, str) and UUID.fullmatch(operation)
              and valid_source_duration(stage_result.get("elapsed_seconds")),
@@ -187,8 +186,11 @@ def _validate_native_outputs(stage_result, result_path, findings_path, findings_
                  and SHA.fullmatch(stage_result["source_checkpoint_sha256"])
                  and snapshot.get("source_checkpoint_sha256") == stage_result["source_checkpoint_sha256"]),
              "Research findings do not bind the operation or original source checkpoint")
+    _require(result_path.name == "stage-result.json", "Research result must use its native filename")
     names = set()
     total = result_path.stat().st_size
+    members = [{"path": f"research/{operation}/stage-result.json", "sha256": result_hash, "content_base64": ""}]
+    encoded_bytes = 4 * ((total + 2) // 3)
     outputs = stage_result.get("outputs")
     _require(isinstance(outputs, list) and 1 <= len(outputs) <= 3, "Invalid research output list")
     for item in outputs:
@@ -206,8 +208,17 @@ def _validate_native_outputs(stage_result, result_path, findings_path, findings_
                  and (name != "findings.json" or item["sha256"] == findings_hash),
                  "Research output descriptor fingerprint or size differs")
         total += len(raw)
+        encoded_bytes += 4 * ((len(raw) + 2) // 3)
+        members.append({"path": item["path"], "sha256": item["sha256"], "content_base64": ""})
         names.add(name)
     _require(total <= 12 * 1024 * 1024, "Research native checkpoint exceeds size limit")
+    # 按 Node 的紧凑格式计算封皮和编码长度，为非空前档摘要保留空间。
+    request = stage_result["request_id"]
+    day = f"{request[8:12]}-{request[12:14]}-{request[14:16]}"
+    envelope = dict(schema_version="research_archive_v1", command_id="0" * 36,
+                    request_id=request, report_date=day, previous_sha256="0" * 64, files=members)
+    framing = len(json.dumps(envelope, separators=(",", ":")).encode("ascii"))
+    _require(framing + encoded_bytes <= 16 * 1024 * 1024, "Research native checkpoint exceeds wire limit")
     _require("findings.json" in names, "Research findings descriptor required")
 
 
@@ -218,7 +229,7 @@ def _verified_research_timing(document, stage_input, snapshot, stage_result, res
                  and any(attempt["elapsed_seconds"] is None for attempt in source["attempt_records"])]
     if not grant_receipts and not status_paths:
         return set()
-    # Only import readback explicitly supplied from outside the source archive.
+    # 只读取来源归档目录外独立获取的 T4 回执。
     _require(subtotals and source_artifacts is not None,
              "Retained timing proof requires a source subtotal and frozen source artifacts")
     root = source_artifacts.resolve(strict=True)
@@ -332,7 +343,7 @@ def _preflight_research(input_path, payload, result, findings, for_editor, sourc
              and stage_result.get("input_sha256") == snapshot.get("input_sha256") == input_hash
              and stage_result.get("stage_status", stage_result.get("status")) in ("ok", "success", "partial")
              and stage_result.get("output_sha256") == findings_hash, "Research result does not bind the original input and findings")
-    _validate_native_outputs(stage_result, result, findings, findings_hash, snapshot)
+    _validate_native_outputs(stage_result, result, result_hash, findings, findings_hash, snapshot)
     _validate_snapshot(snapshot)
     retained = {row["id"]: row for row in snapshot["sources"]}
     _require(len(retained) == len(snapshot["sources"]), "Duplicate research source ID")

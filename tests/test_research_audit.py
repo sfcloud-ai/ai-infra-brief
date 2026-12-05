@@ -1,5 +1,6 @@
 """私有审计的离线合同回归；合成样本不是生产研究或送达证据。"""
 
+from base64 import b64encode
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import hashlib
@@ -9,6 +10,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from ai_brief.cli import main
 from ai_brief.contracts import RESOURCE_ROOT
@@ -18,6 +20,39 @@ from ai_brief.storage import BriefError
 
 def encoded(value):
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def bind_synthetic_editor(case):
+    """给整期测试样本添加与本次确切草稿匹配的合成编辑证据。"""
+    draft = encoded(case.draft)
+    def descriptor(raw):
+        return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+    request_id = "morning-" + case.audit["date"].replace("-", "") + "-r1"
+    editor_id = str(uuid4())
+    name = f"reports/{case.audit['date']}/report.json"
+    bundle = json.dumps(dict(schema_version="1.0", request_id=request_id, repository="sfcloud-ai/ai-infra-reports",
+                             expected_base_sha=case.audit["inputs"]["history_commit"],
+                             prompt_commit_sha=case.audit["inputs"]["prompt_commit"],
+                             files=[dict(path=name, sha256=descriptor(draft)["sha256"],
+                                         base64=b64encode(draft).decode())])).encode()
+    members = [dict(publication_path=name, **descriptor(draft))]
+    review_type = "in_stage_independent_fact_check"
+    editor_request = json.dumps(dict(stage="editor", review_type=review_type, request_id=request_id,
+                                     operation_id=editor_id, bundle=descriptor(bundle), draft=descriptor(draft),
+                                     files=members)).encode()
+    editor_grant = dict(epoch=1, grant_revision=20, grant_command_id=str(uuid4()), input_sha256="a" * 64)
+    signoff = json.dumps(dict(type=review_type, decision="facts_approved", request_id=request_id,
+                              editor_operation_id=editor_id, editor_grant=editor_grant, publication_members=members,
+                              exact_candidate={"editor-review-request.json": descriptor(editor_request),
+                                               "ai-brief-bundle.json": descriptor(bundle), "draft.json": descriptor(draft)})).encode()
+    stage = json.dumps(dict(editor_grant, revision=editor_grant["grant_revision"], stage="editor",
+                            request_id=request_id, operation_id=editor_id, stage_status="ok", dispatch_started=True,
+                            bundle_sha256=descriptor(bundle)["sha256"], output_sha256=descriptor(draft)["sha256"],
+                            draft_sha256=descriptor(draft)["sha256"], independent_fact_check=descriptor(signoff))).encode()
+    for raw in (editor_request, bundle, signoff):
+        case.artifact(raw)
+    editor = next(call for call in case.audit["model_calls"] if call["stage"] == "editor")
+    editor["attempt_records"][-1]["result_sha256"] = case.artifact(stage)
 
 
 class CandidateCorrectionTests(unittest.TestCase):

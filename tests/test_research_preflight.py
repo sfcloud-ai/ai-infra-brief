@@ -1,4 +1,4 @@
-"""Local handoff schema regression; no model, transport or publication."""
+"""合成的研究交接校验回归，使用本地证据。"""
 
 from base64 import b64encode
 from copy import deepcopy
@@ -218,6 +218,27 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(BriefError, reason):
                 preflight_research(frozen, result=result, findings=findings)
         self.write(result.name, {**original, "outputs": [native, extra_descriptor]})
+        self.assertEqual(preflight_research(frozen, result=result, findings=findings)["preflight"], "snapshot")
+
+    def test_native_wire_limit_counts_base64_and_archive_framing(self):
+        frozen, input_sha = self.write("native.json", {"request_id": REQUEST, "stage": "research", "sources": self.source_rows})
+        findings, result = self.result_files(self.snapshot, input_sha)
+        stage = json.loads(result.read_bytes())
+        stage["outputs"].extend({"name": name, "path": f"research/{stage['operation_id']}/{name}",
+                                 "bytes": 6_000_000, "sha256": "0" * 64}
+                                for name in ("candidates.json", "editor-handoff.md"))
+        def fill(slack):
+            size = 12 * 1024 * 1024 - (6_000_000 + findings.stat().st_size + len(json.dumps(stage).encode())) - slack
+            for entry, raw in zip(stage["outputs"][1:], (b"x" * 6_000_000, b"y" * size), strict=True):
+                (self.root / entry["name"]).write_bytes(raw)
+                entry.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            self.write(result.name, stage)
+
+        fill(0)
+        self.assertEqual(result.stat().st_size + sum(entry["bytes"] for entry in stage["outputs"]), 12 * 1024 * 1024)
+        with self.assertRaisesRegex(BriefError, "wire limit"):
+            preflight_research(frozen, result=result, findings=findings)
+        fill(4096)
         self.assertEqual(preflight_research(frozen, result=result, findings=findings)["preflight"], "snapshot")
 
     def test_retry_and_discovery_cannot_borrow_another_response(self):

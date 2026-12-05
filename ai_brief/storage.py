@@ -59,7 +59,7 @@ def sync_directory(path):
 
 @contextlib.contextmanager
 def lock(root):
-    # Read-only preflight also runs on Windows; only the state writer needs flock.
+    # 只读预检可以在 Windows 运行，写入状态时才需要 flock。
     import fcntl
 
     root = Path(root)
