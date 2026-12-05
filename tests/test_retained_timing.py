@@ -51,8 +51,9 @@ class RetainedTimingTests(unittest.TestCase):
 
     def test_ordered_float_sum_does_not_change_retained_reservation(self):
         self.record["attempt_records"] = [self.cancellation, {"status": "failed", "elapsed_seconds": 0.1},
-                                          {"status": "ok", "elapsed_seconds": 0.2}]
-        for original in (0.3, 0.30000000000000004):
+                                          {"status": "failed", "elapsed_seconds": 0.2},
+                                          {"status": "ok", "elapsed_seconds": 0.3}]
+        for original in (0.6, 0.6000000000000001):
             self.record["elapsed_seconds"] = original
             self.assertEqual(self.validate()[0]["reserved_seconds"], 30)
             self.assertEqual(self.record["elapsed_seconds"], original)

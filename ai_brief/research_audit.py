@@ -319,9 +319,13 @@ def _retained_timing_subtotal(record, records, authenticated_cancellations):
     missing = [attempt for attempt in attempts if attempt["elapsed_seconds"] is None]
     measured = [attempt for attempt in attempts if attempt["elapsed_seconds"] is not None]
     amounts = [attempt["elapsed_seconds"] for attempt in measured]
+    # 来源端按原顺序逐项累加，Python 的补偿求和可能得到不同结果。
+    recorded_order = 0.0
+    for value in amounts:
+        recorded_order += value
     _require(measured and all(attempt["status"] != "unknown" for attempt in measured)
              and (Decimal(str(record["elapsed_seconds"])) == sum(Decimal(str(value)) for value in amounts)
-                  or record["elapsed_seconds"] == sum(amounts)),
+                  or record["elapsed_seconds"] == recorded_order),
              "Retained timing subtotal must exactly match all measured attempts")
     proofs = []
     for attempt in missing:
