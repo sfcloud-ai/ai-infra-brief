@@ -302,13 +302,23 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         self.snapshot["checks"][query["family"]].update(status="failed", failure_kind="transport", reason="Provider timeout")
         self.assertEqual(self.verify(self.snapshot, for_editor=True)["preflight"], "snapshot")
         self.snapshot["checks"][query["family"]]["source_ids"] = []
-        with self.assertRaisesRegex(BriefError, "failed coverage has no matching executed attempt"):
+        with self.assertRaisesRegex(BriefError, "Failed coverage requires an attempted matching source"):
+            self.verify(self.snapshot, for_editor=True)
+
+    def test_successful_source_cannot_support_access_denied(self):
+        query = self.snapshot["discovery"]["queries"][0]
+        self.snapshot["checks"][query["family"]].update(status="failed", failure_kind="access_denied",
+                                                       reason="No evidence of access denial")
+        with self.assertRaisesRegex(BriefError, "Access failure needs a failed source record"):
             self.verify(self.snapshot, for_editor=True)
 
     def test_first_edition_event_key_matches_reports_archive_contract(self):
         key = "arxiv-2612.06289v1-suga"
         self.snapshot["candidates"]["items"] = [dict(self.candidate, event_key=key)]
-        self.assertEqual(self.verify(self.snapshot, for_editor=True)["preflight"], "snapshot")
+        receipt = self.verify(self.snapshot, for_editor=True)
+        self.assertEqual(receipt["preflight"], "snapshot")
+        self.assertEqual(receipt["publication_ineligible_event_keys"], [key])
+        self.assertEqual(self.snapshot["candidates"]["items"][0]["event_key"], key)
         for invalid in ("other.thing", "arxiv-2612..06289v1", "arxiv-2612.06289/path",
                         "arxiv-2612.06289%2fpath", "arxiv-2612.06289v0-suga",
                         key + "\n", "arxiv-2612.06289-" + "x" * 80):
@@ -330,7 +340,8 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             self.verify(self.snapshot)
         source["elapsed_seconds"] = None
         source["timing_unavailable_reason"] = "One retained reservation has no measured duration"
-        self.assertEqual(self.verify(self.snapshot, for_editor=True)["preflight"], "snapshot")
+        with self.assertRaisesRegex(BriefError, "cancellation differs from the frozen input"):
+            self.verify(self.snapshot, for_editor=True)
 
     def test_historical_subtotal_needs_both_original_t4_observations(self):
         source = self.snapshot["sources"][0]
@@ -396,7 +407,8 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
 
             def verify(pages, editor=True):
                 return preflight_research(frozen, result=stage, findings=findings, source_artifacts=self.root,
-                                          grant_receipts=(grant_path,), retained_timing_status=pages, for_editor=editor)
+                                          grant_receipts=(grant_path,) if pages else (),
+                                          retained_timing_status=pages, for_editor=editor)
 
             write_status(status, zero_op)
             write_status(research, research_op)
@@ -412,6 +424,14 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             write_status(research, research_op | {"result_file": "0" * 64})
             with self.assertRaisesRegex(BriefError, "original settled Research result"):
                 verify((status, research))
+            source.update(elapsed_seconds=None, timing_unavailable_reason="Retained full reservation")
+            findings, stage = self.result_files(self.snapshot, frozen_hash)
+            self.assertEqual(verify(())["preflight"], "snapshot")
+            source["attempt_records"].pop(0)
+            source["attempts"] -= 1
+            findings, stage = self.result_files(self.snapshot, frozen_hash)
+            with self.assertRaisesRegex(BriefError, "omits a frozen source cancellation"):
+                verify(())
 
     def test_editor_preflight_does_not_upgrade_unattempted_coverage(self):
         old = deepcopy(self.snapshot)

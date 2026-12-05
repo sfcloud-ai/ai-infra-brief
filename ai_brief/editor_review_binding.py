@@ -102,6 +102,11 @@ def audit_editor_publication(read, result_sha, draft, report_date, request_id, p
              and request_id == signoff.get("request_id") == request.get("request_id")
              and stage.get("operation_id") == request.get("operation_id") == signoff.get("editor_operation_id"),
              "Editor publication signoff identity differs")
+    times = (stage.get("started_at"), signoff.get("signed_at"), stage.get("finished_at"))
+    _require(all(isinstance(value, str) for value in times), "Editor publication review timestamps required")
+    started, approved, finished = map(datetime.fromisoformat, times)
+    _require(all(t.tzinfo is not None for t in (started, approved, finished)) and started <= approved <= finished,
+             "Editor approval must be inside the settled Editor interval")
     grant = signoff["editor_grant"]
     _require(all(k in grant and k in stage and grant[k] == stage[k] for k in ("epoch", "grant_command_id", "input_sha256"))
              and grant.get("grant_revision") is not None and grant["grant_revision"] == stage.get("revision"), "Editor publication grant differs")
@@ -254,6 +259,9 @@ def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, st
     _require(result["report_date"] == report_date, "Editor report date differs")
     prefix = f"editor/{result['operation_id']}/"
     if not failed:
+        report = json.loads(draft)
+        _require(all(isinstance(entry.get("event_key"), str) and "." not in entry["event_key"]
+                     for entry in report["entries"]), "Reports first-edition intake does not support new dotted event keys")
         _validate_publication_bundle(bundle, draft, files, report_date, result["request_id"])
     # Publisher 可从不可变报告包恢复成员的原始字节。
     # 保留独立草稿的原始字节，因为原生 stage-result 按其哈希引用草稿。

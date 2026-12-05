@@ -12,7 +12,7 @@ from .coverage import source_matches
 from .discovery import CHECKS, CONTRACT, executed_source_status
 from .research_audit import (
     MAX_PACKAGE_BYTES, _independent_grants, _json, _not_dispatched_observed,
-    _require, _retained_timing_subtotal, _timestamp_not_before, _timing_status_records, _validate_attempt_aggregate,
+    _require, _require_coverage_failure, _retained_timing_subtotal, _timestamp_not_before, _timing_status_records, _validate_attempt_aggregate,
 )
 from .research_continuation import SHA, UUID, settled_research_input, valid_source_duration, validate_stage_input
 from .source_identity import source_identity
@@ -172,7 +172,10 @@ def _prior_source_inventory(manifest, payload, declared_sources, directory):
             remaining[key] -= 1
         else:
             additions.append(row)
-    return {**payload, "sources": [*prior, *additions]}
+    cancellations = prior_document.get("source_cancellations", [])
+    _require(payload.get("source_cancellations", cancellations) == cancellations,
+             "Research continuation changed frozen source cancellations")
+    return {**payload, "sources": [*prior, *additions], "source_cancellations": cancellations}
 
 
 def _validate_native_outputs(stage_result, result_path, result_hash, findings_path, findings_hash, snapshot):
@@ -220,6 +223,39 @@ def _validate_native_outputs(stage_result, result_path, result_hash, findings_pa
     framing = len(json.dumps(envelope, separators=(",", ":")).encode("ascii"))
     _require(framing + encoded_bytes <= 16 * 1024 * 1024, "Research native checkpoint exceeds wire limit")
     _require("findings.json" in names, "Research findings descriptor required")
+
+
+def _bind_frozen_cancellations(stage_input, sources, source_artifacts):
+    frozen = stage_input.get("source_cancellations", [])
+    _require(isinstance(frozen, list), "Invalid frozen cancellation evidence")
+    declared = {}
+    for row in frozen:
+        operation = row.get("operation_id") if isinstance(row, dict) else None
+        digest = row.get("not_dispatched_evidence_sha256") if isinstance(row, dict) else None
+        _require(isinstance(operation, str) and UUID.fullmatch(operation) and operation not in declared
+                 and isinstance(digest, str) and SHA.fullmatch(digest), "Invalid frozen cancellation reference")
+        declared[operation] = digest
+    observed = set()
+    for source in sources:
+        for attempt in source["attempt_records"]:
+            if attempt["status"] != "not_dispatched":
+                continue
+            op = attempt["operation_id"]
+            digest = attempt["not_dispatched_evidence_sha256"]
+            _require(op not in observed and declared.get(op) == digest,
+                     "Research snapshot cancellation differs from the frozen input")
+            result = _json(_source_artifact(source_artifacts, digest), "frozen cancellation result")
+            _require(isinstance(result, dict) and result.get("schema_version") == "source_not_dispatched_v1"
+                     and result.get("request_id") == stage_input["request_id"] and result.get("operation_id") == op
+                     and result.get("input_sha256") == source_identity(source["url"])["hash"]
+                     and result.get("status") == "not_dispatched" and result.get("dispatch_started") is False
+                     and type(result.get("source_requests")) is int and result["source_requests"] == 0
+                     and result.get("elapsed_seconds") is None
+                     and valid_source_duration(result.get("reserved_seconds"))
+                     and result["reserved_seconds"] == attempt["reserved_seconds"] > 0,
+                     "Research cancellation does not preserve its original reservation")
+            observed.add(op)
+    _require(observed == set(declared), "Research snapshot omits a frozen source cancellation")
 
 
 def _verified_research_timing(document, stage_input, snapshot, stage_result, result_hash, source_artifacts,
@@ -373,6 +409,7 @@ def _preflight_research(input_path, payload, result, findings, for_editor, sourc
         _require(source["content_sha256"] == (last["body_sha256"] if last is not None else None),
                  "Research snapshot final response differs from its frozen attempt")
     _require(not any(frozen_attempts.values()), "Research snapshot omits a frozen source attempt")
+    _bind_frozen_cancellations(staged_input, retained.values(), source_artifacts)
     queries = snapshot["discovery"]["queries"]
     current = {}
     used_attempts = set()
@@ -403,9 +440,11 @@ def _preflight_research(input_path, payload, result, findings, for_editor, sourc
             _require(any(executed_source_status(source) == "ok" for source in matching),
                      f"Research coverage has no matching successful evidence: {key}")
         elif check["status"] == "failed":
-            _require(any(executed_source_status(source) in ("ok", "failed", "timeout") for source in matching),
-                     f"Research failed coverage has no matching executed attempt: {key}")
+            _require_coverage_failure(check, matching)
     unattempted = [key for key, value in snapshot["checks"].items() if value["status"] == "not_checked"]
     _require(not for_editor or not unattempted, "First-edition Editor preflight has unattempted checks: " + ", ".join(unattempted))
     return {**receipt, "preflight": "snapshot", "result_sha256": result_hash, "findings_sha256": findings_hash,
-            "unattempted_checks": unattempted, "delivery_allowed": False}
+            "unattempted_checks": unattempted,
+            "publication_ineligible_event_keys": sorted(item["event_key"] for item in snapshot["candidates"]["items"]
+                                                        if "." in item["event_key"]),
+            "delivery_allowed": False}

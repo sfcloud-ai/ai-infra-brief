@@ -152,15 +152,19 @@ class EditorReviewBindingTests(unittest.TestCase):
             "editor-review-request.json": meta(request), "ai-brief-bundle.json": meta(bundle), "draft.json": meta(self.draft)}})
         base = dict(self.grant, stage="editor", stage_status="ok", dispatch_started=True, revision=self.grant["grant_revision"],
                     draft_sha256=meta(self.draft)["sha256"], output_sha256=meta(self.draft)["sha256"],
-                    independent_fact_check=meta(signoff))
+                    independent_fact_check=meta(signoff), finished_at="2026-12-04T07:13:00+08:00")
 
-        def evaluate(candidate):
-            stage = encode(base | {"bundle_sha256": meta(candidate)["sha256"]})
+        def evaluate(candidate, **changes):
+            stage = encode(base | {"bundle_sha256": meta(candidate)["sha256"]} | changes)
             evidence = {f"stage_artifacts/{meta(raw)['sha256']}.json": raw for raw in [stage, request, signoff, candidate]}
             return audit_editor_publication(lambda path, _limit: evidence[path], meta(stage)["sha256"],
                                             self.draft, date, self.grant["request_id"], prompt)
 
         self.assertEqual(evaluate(bundle)["bundle_sha256"], meta(bundle)["sha256"])
+        with self.assertRaisesRegex(ValueError, "approval must be inside"):
+            evaluate(bundle, finished_at=self.grant["started_at"])
+        with self.assertRaisesRegex(ValueError, "timestamps required"):
+            evaluate(bundle, finished_at=None)
         for path in (prefix + "articles/topic-0.md", prefix + "assets/overview.png"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "does not match final bundle"):
                 evaluate(package(files | {path: b"unapproved bytes"}))

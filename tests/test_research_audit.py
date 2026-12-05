@@ -43,10 +43,12 @@ def bind_synthetic_editor(case):
     editor_grant = dict(epoch=1, grant_revision=20, grant_command_id=str(uuid4()), input_sha256="a" * 64)
     signoff = json.dumps(dict(type=review_type, decision="facts_approved", request_id=request_id,
                               editor_operation_id=editor_id, editor_grant=editor_grant, publication_members=members,
+                              signed_at=case.audit["started_at"],
                               exact_candidate={"editor-review-request.json": descriptor(editor_request),
                                                "ai-brief-bundle.json": descriptor(bundle), "draft.json": descriptor(draft)})).encode()
     stage = json.dumps(dict(editor_grant, revision=editor_grant["grant_revision"], stage="editor",
                             request_id=request_id, operation_id=editor_id, stage_status="ok", dispatch_started=True,
+                            started_at=case.audit["started_at"], finished_at=case.audit["finished_at"],
                             bundle_sha256=descriptor(bundle)["sha256"], output_sha256=descriptor(draft)["sha256"],
                             draft_sha256=descriptor(draft)["sha256"], independent_fact_check=descriptor(signoff))).encode()
     for raw in (editor_request, bundle, signoff):

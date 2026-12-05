@@ -79,6 +79,20 @@ def _require(condition, message):
         raise BriefError(message)
 
 
+def _require_coverage_failure(check, matching):
+    _require(check.get("failure_kind") in FAILURE_KINDS and matching and all(s["attempts"] > 0 for s in matching)
+             and any(not community.only_undispatched_attempts(s) for s in matching),
+             "Failed coverage requires an attempted matching source and explicit failure kind")
+    if check["failure_kind"] in {"transport", "access_denied"}:
+        statuses = {"failed", "timeout"} if check["failure_kind"] == "transport" else {"failed"}
+        _require(any(community.executed_source_status(s) in statuses for s in matching), "Access failure needs a failed source record")
+    elif check["failure_kind"] == "unusable_response":
+        _require(any(community.executed_source_status(s) == "failed" and s["content_sha256"] is not None for s in matching),
+                 "Unusable response needs retained failed-source bytes")
+    else:
+        _require(any(s["content_sha256"] is not None for s in matching), "Unusable or incomplete response needs retained source bytes")
+
+
 def _validate_attempt_aggregate(elapsed, attempts, known):
     if elapsed is not None:
         _require(all(a["elapsed_seconds"] is not None for a in attempts),
@@ -982,17 +996,7 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                 blockers.append("required_coverage_not_checked")
         else:
             if complete_contract:
-                _require(check.get("failure_kind") in FAILURE_KINDS and matching and all(s["attempts"] > 0 for s in matching)
-                         and any(not community.only_undispatched_attempts(s) for s in matching),
-                         "Failed coverage requires an attempted matching source and explicit failure kind")
-                if check["failure_kind"] in {"transport", "access_denied"}:
-                    statuses = {"failed", "timeout"} if check["failure_kind"] == "transport" else {"failed"}
-                    _require(any(community.executed_source_status(s) in statuses for s in matching), "Access failure needs a failed source record")
-                elif check["failure_kind"] == "unusable_response":
-                    _require(any(community.executed_source_status(s) == "failed" and s["content_sha256"] is not None for s in matching),
-                             "Unusable response needs retained failed-source bytes")
-                else:
-                    _require(any(s["content_sha256"] is not None for s in matching), "Unusable or incomplete response needs retained source bytes")
+                _require_coverage_failure(check, matching)
             coverage_gaps.append(name)
             if allow_partial:
                 warnings.append({"code": "coverage_incomplete", "path": f"checks.{name}"})
@@ -1486,6 +1490,8 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
     if direct_transport and not blockers and current_revision == 1:
         from .editor_review_binding import audit_editor_publication
 
+        _require(not any("." in entry["event_key"] for entry in draft["entries"]),
+                 "Reports first-edition intake does not support new dotted event keys")
         editor = next((call for call in metadata["model_calls"] if call["stage"] == "editor"), {})
         attempts = editor.get("attempt_records", [])
         _require(attempts and attempts[-1]["status"] == "ok", "Settled Editor signoff required for direct publication")
