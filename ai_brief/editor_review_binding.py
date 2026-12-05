@@ -54,6 +54,11 @@ def bind_editor_review(grant, review_request_bytes, signoff_bytes, bundle, draft
                                     (grant["started_at"], signoff["signed_at"], grant["deadline"]))
     _require(all(t.tzinfo is not None for t in (started, signed, deadline)) and started <= signed < deadline,
              "fact approval is outside the original Editor operation")
+    _validate_signed_members(request, signoff, review_request_bytes, bundle, draft, files)
+    return sha256(signoff_bytes).hexdigest()
+
+
+def _validate_signed_members(request, signoff, review_request_bytes, bundle, draft, files):
     exact = signoff["exact_candidate"]
     _require(_descriptor(exact["editor-review-request.json"]) == _digest(review_request_bytes),
              "fact approval belongs to a different review request")
@@ -64,7 +69,47 @@ def bind_editor_review(grant, review_request_bytes, signoff_bytes, bundle, draft
     _require(bool(expected) and _members(signoff["publication_members"]) == expected
              and {path: _digest(raw) for path, raw in files.items()} == expected,
              "fact approval does not match final publication files")
-    return sha256(signoff_bytes).hexdigest()
+
+
+def audit_editor_publication(read, result_sha, draft, report_date, request_id, prompt_commit):
+    """Replay publication-byte binding from the settled Editor artifacts."""
+    def artifact(digest):
+        _require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
+                 "Editor publication artifact requires its original hash")
+        data = read(f"stage_artifacts/{digest}.json", 8 * 1024 * 1024)
+        _require(_digest(data)[0] == digest, "Editor publication artifact fingerprint mismatch")
+        return data
+
+    stage = json.loads(artifact(result_sha))
+    _require(stage.get("stage") == "editor" and stage.get("request_id") == request_id
+             and stage.get("stage_status") in ("success", "ok") and stage.get("dispatch_started") is True,
+             "A settled Editor output is required")
+    draft_sha = _digest(draft)[0]
+    _require(draft_sha == stage.get("draft_sha256") == stage.get("output_sha256"),
+             "Audited draft differs from the settled Editor draft")
+    bundle_sha = stage.get("bundle_sha256")
+    review = stage.get("independent_fact_check", {})
+    signoff_sha = review.get("sha256")
+    bundle = artifact(bundle_sha)
+    signoff_bytes = artifact(signoff_sha)
+    _require(_digest(signoff_bytes) == _descriptor(review), "Editor signoff descriptor differs")
+    signoff = json.loads(signoff_bytes)
+    request_bytes = artifact(signoff["exact_candidate"]["editor-review-request.json"]["sha256"])
+    request = json.loads(request_bytes)
+    _require(signoff.get("decision") == "facts_approved" and signoff.get("type") == "in_stage_independent_fact_check"
+             and request.get("stage") == "editor" and request.get("review_type") == signoff["type"]
+             and request_id == signoff.get("request_id") == request.get("request_id")
+             and stage.get("operation_id") == request.get("operation_id") == signoff.get("editor_operation_id"),
+             "Editor publication signoff identity differs")
+    grant = signoff["editor_grant"]
+    _require(all(k in grant and k in stage and grant[k] == stage[k] for k in ("epoch", "grant_command_id", "input_sha256"))
+             and grant.get("grant_revision") is not None and grant["grant_revision"] == stage.get("revision"), "Editor publication grant differs")
+    package = json.loads(bundle)
+    _require(package.get("prompt_commit_sha") == prompt_commit, "Editor publication prompt differs")
+    files = {item["path"]: b64decode(item["base64"], validate=True) for item in package["files"]}
+    _validate_publication_bundle(bundle, draft, files, report_date, request_id)
+    _validate_signed_members(request, signoff, request_bytes, bundle, draft, files)
+    return {"result_sha256": result_sha, "bundle_sha256": bundle_sha, "signoff_sha256": signoff_sha}
 
 
 def _validate_operation_clock(grant, start_record, result, started, finished, elapsed):

@@ -11,6 +11,8 @@ Direct audit: read the expected audit.md SHA-256 from the original pinned launch
 
 区分两次审核：Editor 操作仍开放时独立核对完整草稿，并签核匹配最终材料的哈希；Editor 结算后，使用原账本、正式规则和同一候选做正式审核。审计证据与候选原包绑定后直传 T4，交原 Delivery；不发企微。 直连期结算后的正式审核由 Audit 负责；候选或材料变动后重新审计，已经通过且输入未变时复用结果；Delivery 只核对已归档的正式结果。
 
+首发直连的正式审计从已结算 Editor 的归档读回 stage-result.json、ai-brief-bundle.json、editor-review-request.json 和 checks/independent-fact-review.json。照原字节各存到私有审计包的 `stage_artifacts/<sha256>.json`。用同一 bundle 的 report.json 作 draft，审计摘要的 editor_publication 须由固定验证器输出，并由原 Delivery 核对操作、签核及包的摘要。禁止重新序列化原文件、替换页面或海报、手填审计摘要。
+
 编辑首次交来完整私稿时即可逐篇预审事实。对照原始来源核对每条技术断言的适用版本、条件、执行时机及例外，并核对文章卡片、摘要、图中文字和替代文本。把异议连同具体文件、原文位置和适用边界立即交还仍在工作的编辑。复核变更后的文件，为事实通过的整套文件记录摘要值。Audit 随后按已结算的编辑结果运行正式审计，Delivery 只核对审计回执。
 
 ## 当前跨仓发现合同（下一新期）

@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 import unittest
 
-from ai_brief.editor_review_binding import bind_editor_review, _validate_operation_clock, _validate_publication_bundle
+from ai_brief.editor_review_binding import audit_editor_publication, bind_editor_review, _validate_operation_clock, _validate_publication_bundle
 
 
 def encode(value):
@@ -76,6 +76,41 @@ class EditorReviewBindingTests(unittest.TestCase):
 
     def test_exact_approved_revision(self):
         self.assertEqual(self.bind(), meta(encode(self.signoff))["sha256"])
+
+    def test_direct_audit_rejects_article_or_poster_changed_after_editor_signoff(self):
+        date = "2026-12-04"
+        prefix = f"reports/{date}/"
+        files = {prefix + f"articles/topic-{index}.md": b"verified page" for index in range(6)}
+        files[prefix + "assets/overview.png"] = b"verified poster"
+        files[prefix + "report.json"] = self.draft
+        signed_members = [{"publication_path": path, **meta(raw)} for path, raw in files.items()]
+        prompt = "c" * 40
+
+        def package(members):
+            return encode({"schema_version": "1.0", "request_id": self.grant["request_id"],
+                           "repository": "sfcloud-ai/ai-infra-reports", "expected_base_sha": "d" * 40,
+                           "prompt_commit_sha": prompt, "files": [
+                               {"path": path, "sha256": meta(raw)["sha256"], "base64": b64encode(raw).decode("ascii")}
+                               for path, raw in members.items()]})
+
+        bundle = package(files)
+        request = encode(self.request | {"bundle": meta(bundle), "files": signed_members})
+        signoff = encode(self.signoff | {"publication_members": signed_members, "exact_candidate": {
+            "editor-review-request.json": meta(request), "ai-brief-bundle.json": meta(bundle), "draft.json": meta(self.draft)}})
+        base = dict(self.grant, stage="editor", stage_status="ok", dispatch_started=True, revision=self.grant["grant_revision"],
+                    draft_sha256=meta(self.draft)["sha256"], output_sha256=meta(self.draft)["sha256"],
+                    independent_fact_check=meta(signoff))
+
+        def evaluate(candidate):
+            stage = encode(base | {"bundle_sha256": meta(candidate)["sha256"]})
+            evidence = {f"stage_artifacts/{meta(raw)['sha256']}.json": raw for raw in [stage, request, signoff, candidate]}
+            return audit_editor_publication(lambda path, _limit: evidence[path], meta(stage)["sha256"],
+                                            self.draft, date, self.grant["request_id"], prompt)
+
+        self.assertEqual(evaluate(bundle)["bundle_sha256"], meta(bundle)["sha256"])
+        for path in (prefix + "articles/topic-0.md", prefix + "assets/overview.png"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "does not match final bundle"):
+                evaluate(package(files | {path: b"unapproved bytes"}))
 
     def test_stale_signoff_cannot_follow_new_draft_or_poster(self):
         with self.assertRaisesRegex(ValueError, "does not match final draft"):

@@ -1465,6 +1465,18 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
             "readiness": "blocked" if blockers else ("partial" if coverage_gaps else ("ready" if selected_count else "zero_items")),
             "blockers": sorted(set(blockers)), "candidate_count": len(by_event), "selected_count": selected_count,
             "status_entry_count": len(status_entries), "delivery_allowed": False}
+    if direct_transport and not blockers and current_revision == 1:
+        from .editor_review_binding import audit_editor_publication
+
+        editor = next((call for call in metadata["model_calls"] if call["stage"] == "editor"), {})
+        attempts = editor.get("attempt_records", [])
+        _require(attempts and attempts[-1]["status"] == "ok", "Settled Editor signoff required for direct publication")
+        request = "morning-" + metadata["date"].replace("-", "") + "-r1"
+        try:
+            result["editor_publication"] = audit_editor_publication(
+                read, attempts[-1]["result_sha256"], draft_bytes, metadata["date"], request, metadata["inputs"]["prompt_commit"])
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise BriefError(f"Invalid settled Editor publication evidence: {exc}") from exc
     _require(not timing_subtotals or timing_provenance is not None,
              "Retained source timing subtotal requires original settled Research provenance")
     _require(timing_provenance is not None or used_cancellation_status == set(timing_status),
