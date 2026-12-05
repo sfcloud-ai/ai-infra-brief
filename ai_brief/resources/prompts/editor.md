@@ -7,6 +7,8 @@
 
 从 T4 核对原研究结算。原 Editor 对话在开始编辑前用 client ALIAS editor-claim REQUEST ABSOLUTE_GRANT ABSOLUTE_TIMING OPERATION_ID ABSOLUTE_FROZEN_INPUT ABSOLUTE_STAGE_START 领取；只用新鲜返回的 editor_dispatch_consumed，从原授权和领取回执固定操作与预算并保留原字节。未知先对账，不重新开始；查到的旧回执只用于对账，不能当新领取。不要用单轮模型执行器启动 Editor。在 Editor 操作仍开放时，把第一份完整草稿交既有 Audit 做独立事实签核；修订后以匹配最终六篇、横版海报和哈希的签核作为结算前置。从既有 Audit 对话接收最终签核原件和摘要，用 python -m ai_brief.editor_review_binding ABSOLUTE_OPERATION_DIR ABSOLUTE_GRANT_CONTEXT ABSOLUTE_AUDIT_SIGNOFF ARCHIVE_COMMAND_ID PREVIOUS_SHA ABSOLUTE_ARCHIVE 封存签核版。授权上下文取自原领取和原操作计时，原生直连时将原领取的 receipt_sha256 放入授权上下文，Audit 对话取自本机固定角色配置；不采用稿件自带的声明。领取成功后保留客户端写出的 `stage-start.json`。完成签核后先在同一执行机调用 `editor-finish REQUEST ABSOLUTE_STAGE_START ABSOLUTE_STAGE_FINISH`，将原始 `stage-finish.json` 的结束时间和耗时填入结果；封存时核验两份计时原件。按既有 put、原件读回、settle 流程只结算一次。结算 Editor 后，再交既有 Audit 做正式审核。编辑输出不替代审核或发布。
 
+当原直连 grant 明示 `direct_grant.editor_clock_version=1` 时，用可保持 stdin 打开的执行会话启动原 `editor-claim` 命令。收到含 T4 起点提交回执的 `editor_dispatch_consumed` 才开始编辑，并从原授权把 `editor_clock_version=1` 写入封存授权上下文。独立签核完成后，向同一尚存会话输入一行 `finish`，等待 T4 已提交终点。用 `client ALIAS editor-clock-recover REQUEST OPERATION_ID ABSOLUTE_STAGE_START ABSOLUTE_STAGE_FINISH` 从原 T4 读回两份原字节，再封存和结算。读回只提供证据。若原会话退出、丢失回应或工作目录遗失，先读回原记录；只有起点时保留原操作待对账，不补采终点、不重新领取。没有该版本标记的授权沿用原计时流程。
+
 ## 六主题整期交付
 
 整期首发按 event_key 在研究交接清单中查找所属的 article_id，并从原研究结果核对来源。引擎正文在同一文件内按 vLLM、SGLang、DeepInfer 分节，每节引用实际来源，或交代已完成的检索及其结果、已知缺口。其他专题已经收录的事件可在此解释引擎影响，索引沿用原事件。

@@ -56,6 +56,13 @@ class EditorReviewBindingTests(unittest.TestCase):
                         input_sha256=grant["input_sha256"], reserved_seconds=900)
         native_start = start | {"clock": "node_hrtime_v1", "native_dispatch": dispatch}
         self.assertTrue(_validate_operation_clock(native_grant, native_start, result, started, finished, 700))
+        hosted_grant = native_grant | {"editor_clock_version": 1}
+        hosted_start = native_start | {"host_clock_version": 1, "execution_sha256": "c" * 64}
+        self.assertTrue(_validate_operation_clock(hosted_grant, hosted_start, result, started, finished, 700))
+        for g, record in ((hosted_grant, native_start), (native_grant, hosted_start),
+                          (hosted_grant, hosted_start | {"host_clock_version": True})):
+            with self.assertRaisesRegex(ValueError, "hosted clock protocol"):
+                _validate_operation_clock(g, record, result, started, finished, 700)
         for bad_start in (start, native_start | {"native_dispatch": {**dispatch, "operation_id": "other"}}):
             with self.assertRaisesRegex(ValueError, "original native dispatch"):
                 _validate_operation_clock(native_grant, bad_start, result, started, finished, 700)

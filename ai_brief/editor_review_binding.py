@@ -73,6 +73,15 @@ def _validate_operation_clock(grant, start_record, result, started, finished, el
                      for key in ("request_id", "operation_id", "input_sha256", "epoch", "grant_revision",
                                  "grant_command_id", "started_at", "reserved_seconds")),
              "Editor timing does not match the original stage start")
+    host_version = grant.get("editor_clock_version")
+    if host_version is not None or "host_clock_version" in start_record:
+        _require(type(host_version) is int and host_version == 1
+                 and type(start_record.get("host_clock_version")) is int
+                 and start_record["host_clock_version"] == host_version
+                 and isinstance(start_record.get("execution_sha256"), str)
+                 and re.fullmatch(r"[a-f0-9]{64}", start_record["execution_sha256"])
+                 and "receipt_sha256" in grant,
+                 "Editor timing does not match the hosted clock protocol")
     native_timing = ("receipt_sha256" in grant or "native_dispatch" in start_record
                      or "clock" in start_record)
     if native_timing:
