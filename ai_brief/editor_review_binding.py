@@ -319,6 +319,12 @@ def _validate_publication_bundle(bundle, draft, files, report_date, request_id):
                  and _digest(content)[0] == item["sha256"], "publication bundle member bytes differ")
         if match[2].startswith("articles/"):
             _require(len(content) <= 256 * 1024, "publication article exceeds Reports input limit")
+            try:
+                article = content.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise EditorPublicationError("publication article must be UTF-8") from None
+            _require(not article.startswith("---") and "\0" not in article,
+                     "publication article contains front matter or a null character")
         if match[2] == "report.json":
             _require(len(content) < 128 * 1024, "publication report metadata exceeds Reports input limit")
         member_bytes += len(content)

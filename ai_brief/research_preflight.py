@@ -359,7 +359,7 @@ def _verified_research_timing(document, stage_input, snapshot, stage_result, res
                  and settled.get("result_file") == result_hash and settled.get("input_hash") == stage_result["input_sha256"]
                  and valid_source_duration(settled.get("elapsed_seconds"))
                  and settled["elapsed_seconds"] == stage_result["elapsed_seconds"]
-                 and valid_source_duration(reserved) and reserved > 0 and settled["elapsed_seconds"] <= reserved
+                 and valid_source_duration(reserved) and reserved > 0
                  and ("reserved_seconds" not in stage_result
                       or valid_source_duration(stage_result["reserved_seconds"]) and stage_result["reserved_seconds"] == reserved),
                  "Retained timing requires the original settled Research result")

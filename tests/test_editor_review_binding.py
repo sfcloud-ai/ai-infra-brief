@@ -241,14 +241,17 @@ class PublicationBundleTests(unittest.TestCase):
                                           "repository": "sfcloud-ai/ai-infra-reports", "files": [{}]}))
 
     def test_signed_article_must_fit_reports_intake_limit(self):
-        body = b"x" * (256 * 1024 + 1)
         prefix = "reports/2026-12-04/"
-        draft = encode({"articles": [{"id": "gpu", "sha256": meta(body)["sha256"]}],
-                        "images": [{"path": "assets/overview.png", "sha256": meta(b"poster")["sha256"]}],
-                        "poster": "assets/overview.png"})
-        with self.assertRaisesRegex(ValueError, "article exceeds Reports input limit"):
-            self.check({prefix+"report.json": draft, prefix+"articles/gpu.md": body,
-                        prefix+"assets/overview.png": b"poster"}, draft=draft)
+        for body, reason in ((b"x" * (256 * 1024 + 1), "exceeds Reports input limit"),
+                             (b"\xef\xbb\xbf---\nsummary: example", "contains front matter"),
+                             (b"sample\x00text", "contains front matter"), (b"\xfftext", "must be UTF-8")):
+            with self.subTest(reason=reason):
+                draft = encode({"articles": [{"id": "gpu", "sha256": meta(body)["sha256"]}],
+                                "images": [{"path": "assets/overview.png", "sha256": meta(b"poster")["sha256"]}],
+                                "poster": "assets/overview.png"})
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.check({prefix+"report.json": draft, prefix+"articles/gpu.md": body,
+                                prefix+"assets/overview.png": b"poster"}, draft=draft)
 
 
 if __name__ == "__main__":
