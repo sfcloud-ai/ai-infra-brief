@@ -135,6 +135,9 @@ class EditorReviewBindingTests(unittest.TestCase):
         prefix = f"reports/{date}/"
         files = {prefix + f"articles/topic-{index}.md": b"verified page" for index in range(6)}
         files[prefix + "assets/overview.png"] = b"verified poster"
+        self.draft = encode({"articles": [{"id": f"topic-{index}", "sha256": meta(b"verified page")["sha256"]} for index in range(6)],
+                             "images": [{"path": "assets/overview.png", "sha256": meta(b"verified poster")["sha256"]}],
+                             "poster": "assets/overview.png"})
         files[prefix + "report.json"] = self.draft
         signed_members = [{"publication_path": path, **meta(raw)} for path, raw in files.items()]
         prompt = "c" * 40
@@ -147,24 +150,28 @@ class EditorReviewBindingTests(unittest.TestCase):
                                for path, raw in members.items()]})
 
         bundle = package(files)
-        request = encode(self.request | {"bundle": meta(bundle), "files": signed_members})
+        request = encode(self.request | {"bundle": meta(bundle), "draft": meta(self.draft), "files": signed_members})
         signoff = encode(self.signoff | {"publication_members": signed_members, "exact_candidate": {
             "editor-review-request.json": meta(request), "ai-brief-bundle.json": meta(bundle), "draft.json": meta(self.draft)}})
         base = dict(self.grant, stage="editor", stage_status="ok", dispatch_started=True, revision=self.grant["grant_revision"],
                     draft_sha256=meta(self.draft)["sha256"], output_sha256=meta(self.draft)["sha256"],
-                    independent_fact_check=meta(signoff), finished_at="2026-12-04T07:13:00+08:00")
+                    independent_fact_check=meta(signoff), finished_at="2026-12-04T07:13:00+08:00",
+                    elapsed_seconds=780, reserved_seconds=900)
 
         def evaluate(candidate, **changes):
             stage = encode(base | {"bundle_sha256": meta(candidate)["sha256"]} | changes)
             evidence = {f"stage_artifacts/{meta(raw)['sha256']}.json": raw for raw in [stage, request, signoff, candidate]}
             return audit_editor_publication(lambda path, _limit: evidence[path], meta(stage)["sha256"],
-                                            self.draft, date, self.grant["request_id"], prompt)
+                                            self.draft, date, self.grant["request_id"], prompt,
+                                            dict(elapsed_seconds=780, reserved_seconds=900, input_sha256=self.grant["input_sha256"]))
 
         self.assertEqual(evaluate(bundle)["bundle_sha256"], meta(bundle)["sha256"])
         with self.assertRaisesRegex(ValueError, "approval must be inside"):
             evaluate(bundle, finished_at=self.grant["started_at"])
         with self.assertRaisesRegex(ValueError, "timestamps required"):
             evaluate(bundle, finished_at=None)
+        with self.assertRaisesRegex(ValueError, "timing or input differs"):
+            evaluate(bundle, elapsed_seconds=1)
         for path in (prefix + "articles/topic-0.md", prefix + "assets/overview.png"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "does not match final bundle"):
                 evaluate(package(files | {path: b"unapproved bytes"}))
@@ -204,7 +211,14 @@ class PublicationBundleTests(unittest.TestCase):
     def test_stable_and_legacy_r1_layouts(self):
         for version in ("", "r1/"):
             prefix = "reports/2026-12-04/" + version
-            self.check({prefix+"report.json": b"approved", prefix+"articles/gpu.md": b"evidence"})
+            draft = encode({"articles": [{"id": "gpu", "sha256": meta(b"evidence")["sha256"]}],
+                            "images": [{"path": "assets/overview.png", "sha256": meta(b"poster")["sha256"]}],
+                            "poster": "assets/overview.png"})
+            files = {prefix+"report.json": draft, prefix+"articles/gpu.md": b"evidence", prefix+"assets/overview.png": b"poster"}
+            self.check(files, draft=draft)
+            for path in (prefix + "articles/gpu.md", prefix + "assets/overview.png"):
+                with self.assertRaisesRegex(ValueError, "article and image declarations"):
+                    self.check({name: raw for name, raw in files.items() if name != path}, draft=draft)
 
     def test_noncanonical_mixed_and_stale_signed_members(self):
         prefix = "reports/2026-12-04/"

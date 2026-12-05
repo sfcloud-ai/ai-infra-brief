@@ -79,7 +79,8 @@ class CompleteEditionTests(unittest.TestCase):
         case.candidate["event_key"] = case.audit["decisions"][0]["event_key"] = key
         case.draft["entries"][0].update(id=slug, event_key=key)
         self.settle_checks(case)
-        self.assertEqual(case.check()["readiness"], "ready")
+        with self.assertRaisesRegex(BriefError, "intake does not support new dotted event keys"):
+            case.check()
         case.candidate["event_key"] = case.audit["decisions"][0]["event_key"] = slug
         case.draft["entries"][0]["event_key"] = slug
         with self.assertRaisesRegex(BriefError, "Settled research candidates differ"):

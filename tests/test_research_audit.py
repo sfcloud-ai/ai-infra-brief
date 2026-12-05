@@ -24,23 +24,36 @@ def encoded(value):
 
 def bind_synthetic_editor(case):
     """给整期测试样本添加与本次确切草稿匹配的合成编辑证据。"""
+    request_id = "morning-" + case.audit["date"].replace("-", "") + "-r1"
+    prefix = f"reports/{case.audit['date']}/"
+    articles = case.draft.setdefault("articles", [{"id": "sample"}])
+    poster = case.draft.setdefault("poster", "assets/overview.png")
+    pages = {}
+    for article in articles:
+        page = article["id"].encode()
+        article["sha256"] = hashlib.sha256(page).hexdigest()
+        pages[prefix + f"articles/{article['id']}.md"] = page
+    fixture_image = b"synthetic article poster"
+    case.draft["images"] = [{"path": poster, "sha256": hashlib.sha256(fixture_image).hexdigest()}]
+    pages[prefix + poster] = fixture_image
     draft = encoded(case.draft)
     def descriptor(raw):
         return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
-    request_id = "morning-" + case.audit["date"].replace("-", "") + "-r1"
     editor_id = str(uuid4())
-    name = f"reports/{case.audit['date']}/report.json"
+    pages[prefix + "report.json"] = draft
     bundle = json.dumps(dict(schema_version="1.0", request_id=request_id, repository="sfcloud-ai/ai-infra-reports",
                              expected_base_sha=case.audit["inputs"]["history_commit"],
                              prompt_commit_sha=case.audit["inputs"]["prompt_commit"],
-                             files=[dict(path=name, sha256=descriptor(draft)["sha256"],
-                                         base64=b64encode(draft).decode())])).encode()
-    members = [dict(publication_path=name, **descriptor(draft))]
+                             files=[dict(path=name, sha256=descriptor(raw)["sha256"],
+                                         base64=b64encode(raw).decode()) for name, raw in pages.items()])).encode()
+    members = [dict(publication_path=name, **descriptor(raw)) for name, raw in pages.items()]
     review_type = "in_stage_independent_fact_check"
     editor_request = json.dumps(dict(stage="editor", review_type=review_type, request_id=request_id,
                                      operation_id=editor_id, bundle=descriptor(bundle), draft=descriptor(draft),
                                      files=members)).encode()
-    editor_grant = dict(epoch=1, grant_revision=20, grant_command_id=str(uuid4()), input_sha256="a" * 64)
+    editor = next(call for call in case.audit["model_calls"] if call["stage"] == "editor")
+    attempt = editor["attempt_records"][-1]
+    editor_grant = dict(epoch=1, grant_revision=20, grant_command_id=str(uuid4()), input_sha256=attempt["input_sha256"])
     signoff = json.dumps(dict(type=review_type, decision="facts_approved", request_id=request_id,
                               editor_operation_id=editor_id, editor_grant=editor_grant, publication_members=members,
                               signed_at=case.audit["started_at"],
@@ -49,12 +62,12 @@ def bind_synthetic_editor(case):
     stage = json.dumps(dict(editor_grant, revision=editor_grant["grant_revision"], stage="editor",
                             request_id=request_id, operation_id=editor_id, stage_status="ok", dispatch_started=True,
                             started_at=case.audit["started_at"], finished_at=case.audit["finished_at"],
+                            elapsed_seconds=attempt["elapsed_seconds"], reserved_seconds=attempt["reserved_seconds"],
                             bundle_sha256=descriptor(bundle)["sha256"], output_sha256=descriptor(draft)["sha256"],
                             draft_sha256=descriptor(draft)["sha256"], independent_fact_check=descriptor(signoff))).encode()
     for raw in (editor_request, bundle, signoff):
         case.artifact(raw)
-    editor = next(call for call in case.audit["model_calls"] if call["stage"] == "editor")
-    editor["attempt_records"][-1]["result_sha256"] = case.artifact(stage)
+    attempt["result_sha256"] = case.artifact(stage)
 
 
 class CandidateCorrectionTests(unittest.TestCase):

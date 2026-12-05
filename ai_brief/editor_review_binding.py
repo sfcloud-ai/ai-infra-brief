@@ -72,7 +72,7 @@ def _validate_signed_members(request, signoff, review_request_bytes, bundle, dra
              "fact approval does not match final publication files")
 
 
-def audit_editor_publication(read, result_sha, draft, report_date, request_id, prompt_commit):
+def audit_editor_publication(read, result_sha, draft, report_date, request_id, prompt_commit, attempt):
     """从已结算的编辑阶段原件重验发布字节。"""
     def artifact(digest):
         _require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
@@ -82,6 +82,10 @@ def audit_editor_publication(read, result_sha, draft, report_date, request_id, p
         return data
 
     stage = json.loads(artifact(result_sha))
+    _require(all(type(attempt.get(field)) in (int, float) and type(stage.get(field)) in (int, float)
+                 and stage[field] == attempt[field] for field in ("elapsed_seconds", "reserved_seconds"))
+             and stage.get("input_sha256") == attempt.get("input_sha256"),
+             "Editor audit timing or input differs from the settled result")
     _require(stage.get("stage") == "editor" and stage.get("request_id") == request_id
              and stage.get("stage_status") in ("success", "ok") and stage.get("dispatch_started") is True,
              "A settled Editor output is required")
@@ -113,8 +117,8 @@ def audit_editor_publication(read, result_sha, draft, report_date, request_id, p
     package = json.loads(bundle)
     _require(package.get("prompt_commit_sha") == prompt_commit, "Editor publication prompt differs")
     files = {item["path"]: b64decode(item["base64"], validate=True) for item in package["files"]}
-    _validate_publication_bundle(bundle, draft, files, report_date, request_id)
     _validate_signed_members(request, signoff, request_bytes, bundle, draft, files)
+    _validate_publication_bundle(bundle, draft, files, report_date, request_id)
     return {"result_sha256": result_sha, "bundle_sha256": bundle_sha, "signoff_sha256": signoff_sha}
 
 
@@ -311,6 +315,18 @@ def _validate_publication_bundle(bundle, draft, files, report_date, request_id):
     _require(len(directories) == 1 and members == {path: _digest(raw) for path, raw in files.items()}
              and members.get(next(iter(directories)) + "report.json") == _digest(draft),
              "publication bundle does not match the signed publication files")
+    prefix = next(iter(directories))
+    report = json.loads(draft)
+    articles, images = report.get("articles"), report.get("images")
+    _require(isinstance(articles, list) and articles and isinstance(images, list) and images,
+             "publication draft must declare article and image members")
+    declarations = [(f"articles/{item['id']}.md", item["sha256"]) for item in articles]
+    declarations += [(item["path"], item["sha256"]) for item in images]
+    expected = {prefix + path: sha for path, sha in declarations}
+    _require(len(expected) == len(declarations) and prefix + report["poster"] in expected
+             and any(item["path"] == report["poster"] for item in images)
+             and expected == {path: value[0] for path, value in members.items() if path != prefix + "report.json"},
+             "publication bundle does not match the article and image declarations")
 
 
 def main(argv=None):

@@ -67,7 +67,8 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
                         payload_sha256=digest, **binding)
         path, _ = self.write("manifest.json", manifest)
         self.assertEqual(preflight_research(path, payload=payload, source_artifacts=self.root)["preflight"], "input")
-        findings, result = self.result_files(self.snapshot, hashlib.sha256(path.read_bytes()).hexdigest())
+        findings, result = self.result_files(self.snapshot, hashlib.sha256(path.read_bytes()).hexdigest(),
+                                             [compact | {"input_sha256": raw["input_sha256"]}])
         self.assertEqual(preflight_research(path, payload=payload, source_artifacts=self.root,
                                             findings=findings, result=result)["preflight"], "snapshot")
         changed_prior, changed_sha = self.write("changed-prior.json", {**original, "sources": [
@@ -160,7 +161,7 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
                              archive_sha256="c"*64, original_command=dict(sha256=command_hash,
                              bytes=len(json.dumps(original).encode())))))
         frozen, digest = self.write("nested.json", dict(request_id=REQUEST, stage="research", sources=rows))
-        findings, result = self.result_files(self.snapshot, digest)
+        findings, result = self.result_files(self.snapshot, digest, rows)
         self.assertEqual(preflight_research(frozen, source_artifacts=self.root, result=result,
                                             findings=findings)["preflight"], "snapshot")
         oversized = deepcopy(rows[0])
@@ -181,17 +182,66 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(BriefError, "artifact fingerprint mismatch"):
             preflight_research(frozen, source_artifacts=self.root)
 
-    def verify(self, snapshot, for_editor=False):
-        frozen, digest = self.write("frozen.json", {
-            "request_id": REQUEST, "stage": "research", "sources": self.source_rows,
-        })
-        findings, result = self.result_files(snapshot, digest)
-        return preflight_research(frozen, result=result, findings=findings, for_editor=for_editor)
+    def native_rows(self):
+        rows = []
+        for index, row in enumerate(self.source_rows, 1):
+            operation = f"11111111-4242-4242-8242-{index:012d}"
+            bound = dict(row, operation_id=operation, input_sha256=source_identity(row["url"])["hash"])
+            raw = dict(bound, request_id=REQUEST, content_sha256=row["body_sha256"])
+            rows.append(dict(bound, result_sha256=self.artifact(raw)))
+        return rows
 
-    def result_files(self, snapshot, digest):
+    def verify(self, snapshot, for_editor=False, *, with_receipt=True, exact_inventory=True):
+        if not for_editor:
+            frozen, digest = self.write("frozen.json", {"request_id": REQUEST, "stage": "research", "sources": self.source_rows})
+            findings, result = self.result_files(snapshot, digest)
+            return preflight_research(frozen, result=result, findings=findings)
+        rows = self.native_rows()
+        plan = json.dumps({"request_id": REQUEST}).encode()
+        ledger = dict(request_id=REQUEST, plan_hash=hashlib.sha256(plan).hexdigest(),
+                      inputs_hash="a" * 64, owner_id="fixture", epoch=1, revision=10)
+        frozen, digest = self.write("frozen.json", dict(request_id=REQUEST, stage="research", sources=rows,
+                                    plan_sha256=ledger["plan_hash"], inputs_sha256=ledger["inputs_hash"]))
+        findings, result = self.result_files(snapshot, digest, rows if exact_inventory else ())
+        native = json.loads(result.read_bytes()) | dict(grant_transport="t4_direct_control_v1", reserved_seconds=60)
+        result, stage_hash = self.write(result.name, native)
+        op = dict(request_id=REQUEST, operation_id=native["operation_id"], kind="model", operation_key="research",
+                  result_file=stage_hash, input_hash=digest, elapsed_seconds=1, reserved_seconds=60,
+                  phase="acknowledged", result_archive="f" * 64)
+        with TemporaryDirectory() as directory:
+            proof = Path(directory) / "status.json"
+            proof.write_text(json.dumps(dict(type="control_observed", result=dict(
+                status="observed", command_transport="t4_direct_control_v1", request_id=REQUEST, run=ledger,
+                plan_base64=b64encode(plan).decode(), operations=[op]))), encoding="utf-8")
+            return preflight_research(frozen, result=result, findings=findings, for_editor=True,
+                                      source_artifacts=self.root, retained_timing_status=(proof,) if with_receipt else ())
+
+    def test_editor_rejects_missing_t4_settlement_and_source_inventory(self):
+        with self.assertRaisesRegex(BriefError, "original settled Research result"):
+            self.verify(self.snapshot, for_editor=True, with_receipt=False)
+        with self.assertRaisesRegex(BriefError, "findings source inventory differs"):
+            self.verify(self.snapshot, for_editor=True, exact_inventory=False)
+
+    def test_successful_retry_does_not_replace_the_queried_failed_attempt(self):
+        query = self.snapshot["discovery"]["queries"][0]
+        source = next(item for item in self.snapshot["sources"] if item["id"] == query["source_id"])
+        row = next(item for item in self.source_rows if item["url"] == source["url"])
+        self.source_rows.insert(self.source_rows.index(row), dict(row, status="timeout", body_sha256=None))
+        source["attempt_records"].insert(0, dict(source["attempt_records"][0], status="timeout", error="provider timeout"))
+        source["attempts"] = 2
+        source["elapsed_seconds"] *= 2
+        query.update(response_sha256=None, results=[])
+        with self.assertRaisesRegex(BriefError, "coverage has no matching successful evidence"):
+            self.verify(self.snapshot, for_editor=True)
+
+    def result_files(self, snapshot, digest, rows=()):
         operation = "99999999-9999-4999-8999-999999999999"
+        sources = {row["operation_id"]: dict(operation_id=row["operation_id"], input_sha256=row["input_sha256"],
+                   result_sha256=row.get("result_sha256", row.get("raw_result", {}).get("sha256")),
+                   body_sha256=row.get("body_sha256", row.get("artifacts", {}).get("response.body.bin", {}).get("sha256")))
+                   for row in rows}
         findings, output = self.write("findings.json", dict(snapshot, request_id=REQUEST, input_sha256=digest,
-                                                    stage="research", operation_id=operation, source_records={}))
+                                                    stage="research", operation_id=operation, source_records=sources))
         result, _ = self.write("stage-result.json", {
             "stage": "research", "request_id": REQUEST, "stage_status": "partial",
             "operation_id": operation, "elapsed_seconds": 1, "input_sha256": digest, "output_sha256": output,
@@ -336,7 +386,7 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             "operation_id": "f536940f-ddde-417a-8dd0-a160e468df88",
             "not_dispatched_evidence_sha256": "a" * 64,
         })
-        with self.assertRaisesRegex(BriefError, "Known aggregate duration requires complete per-attempt timing"):
+        with self.assertRaisesRegex(BriefError, "frozen subtotal evidence"):
             self.verify(self.snapshot)
         source["elapsed_seconds"] = None
         source["timing_unavailable_reason"] = "One retained reservation has no measured duration"
@@ -378,10 +428,11 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
                                                  operation_id=op, not_dispatched_evidence_sha256=digest))
         cancellation = dict(operation_id=op, not_dispatched_evidence_sha256=digest,
                             settlement={"args": {"archive_sha256": "e" * 64}})
-        frozen, frozen_hash = self.write("frozen.json", dict(request_id=REQUEST, stage="research", sources=self.source_rows,
+        rows = self.native_rows()
+        frozen, frozen_hash = self.write("frozen.json", dict(request_id=REQUEST, stage="research", sources=rows,
                                    plan_sha256=ledger["plan_hash"], inputs_sha256=ledger["inputs_hash"],
                                    source_cancellations=[cancellation]))
-        findings, stage = self.result_files(self.snapshot, frozen_hash)
+        findings, stage = self.result_files(self.snapshot, frozen_hash, rows)
         output = json.loads(stage.read_bytes()) | dict(grant_transport="t4_direct_control_v1",
                                                        finished_at="2026-11-01T00:00:00Z", reserved_seconds=60)
         stage, stage_hash = self.write(stage.name, output)
@@ -405,9 +456,9 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
                 path.write_text(json.dumps(envelope(dict(status="observed", command_transport="t4_direct_control_v1",
                     request_id=REQUEST, run=ledger, plan_base64=b64encode(plan).decode(), operations=[row]))), encoding="utf-8")
 
-            def verify(pages, editor=True):
+            def verify(pages, editor=True, include_grant=True):
                 return preflight_research(frozen, result=stage, findings=findings, source_artifacts=self.root,
-                                          grant_receipts=(grant_path,) if pages else (),
+                                          grant_receipts=(grant_path,) if include_grant else (),
                                           retained_timing_status=pages, for_editor=editor)
 
             write_status(status, zero_op)
@@ -425,13 +476,13 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(BriefError, "original settled Research result"):
                 verify((status, research))
             source.update(elapsed_seconds=None, timing_unavailable_reason="Retained full reservation")
-            findings, stage = self.result_files(self.snapshot, frozen_hash)
-            self.assertEqual(verify(())["preflight"], "snapshot")
+            findings, stage = self.result_files(self.snapshot, frozen_hash, rows)
+            self.assertEqual(verify((), editor=False, include_grant=False)["preflight"], "snapshot")
             source["attempt_records"].pop(0)
             source["attempts"] -= 1
-            findings, stage = self.result_files(self.snapshot, frozen_hash)
+            findings, stage = self.result_files(self.snapshot, frozen_hash, rows)
             with self.assertRaisesRegex(BriefError, "omits a frozen source cancellation"):
-                verify(())
+                verify((), editor=False, include_grant=False)
 
     def test_editor_preflight_does_not_upgrade_unattempted_coverage(self):
         old = deepcopy(self.snapshot)

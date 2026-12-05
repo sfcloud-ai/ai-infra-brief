@@ -48,3 +48,11 @@ class RetainedTimingTests(unittest.TestCase):
         self.record["elapsed_seconds"] += 0.00000001
         with self.assertRaisesRegex(BriefError, "exactly match"):
             self.validate()
+
+    def test_ordered_float_sum_does_not_change_retained_reservation(self):
+        self.record["attempt_records"] = [self.cancellation, {"status": "failed", "elapsed_seconds": 0.1},
+                                          {"status": "ok", "elapsed_seconds": 0.2}]
+        for original in (0.3, 0.30000000000000004):
+            self.record["elapsed_seconds"] = original
+            self.assertEqual(self.validate()[0]["reserved_seconds"], 30)
+            self.assertEqual(self.record["elapsed_seconds"], original)

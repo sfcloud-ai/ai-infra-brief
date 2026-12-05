@@ -9,7 +9,7 @@
 
 ### 冻结直连操作手册 本提示词版本只给已激活直连的新期固定；Slack 期保持上一个版本。
 
-发 Research reserve 前，用当期固定 Brief 的 `preflight-research` 核对冻结输入。嵌套或精简来源传入 `--source-artifacts DIR`，只从按 SHA-256 命名的原件投影。Research 成功或部分结果入库前，复跑同一命令并绑定原 result 和 findings。发首版 Editor grant 前，对同一已结算 Research 的确切输入与输出追加 `--for-editor` 再做本地复核。对于原样保留的历史计时小计，除原 grant 与未派发操作的独立读回，还须通过 `--retained-timing-status` 提供同一账本修订的 Research 已结单操作状态；未派发的预留原额照计。保留摘要和未查项，按冻结覆盖合同判断能否接续。此检查不产生审签、发布许可或送达回执。
+发 Research reserve 前，用当期固定 Brief 的 `preflight-research` 核对冻结输入。嵌套或精简来源传入 `--source-artifacts DIR`，只从按 SHA-256 命名的原件投影。Research 成功或部分结果入库前，复跑同一命令并绑定原 result 和 findings。发首版 Editor grant 前，对同一已结算 Research 的确切输入与输出追加 `--for-editor`，并通过 `--retained-timing-status` 传入从 T4 独立读取的 Research 已结单操作页。若有历史计时小计，同一修订还要加未派发操作的原生单操作页和原 grant，预约原额照计。保留摘要、未查项及首版不能刊发的事件键，按冻结覆盖合同判断能否接续。此检查不产生审签、发布许可或送达回执。
 
 - 当期启动清单固定 Brief/Reports SHA、T4 入口和 SSH 别名、日期、原预算；transport 为 t4_direct_v1。只对尚未开始的当期使用。发现旧通道已启动时保留原路线，不双跑、不重写历史。
 - 五角色调用同一 Reports SHA 的 scripts/direct-research-client.mjs。SSH 别名由本机配置提供，必须命中已验证主机密钥和专用受限入口。不在聊天、日志或参数中放密钥。Windows 使用二进制文件直传，不用文本管道。

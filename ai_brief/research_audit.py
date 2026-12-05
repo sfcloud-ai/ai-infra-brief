@@ -134,7 +134,7 @@ def _timing_status_records(paths, root, request, max_records, *, plan_commits=No
     records, head = {}, None
     for path in paths:
         resolved = Path(path).resolve(strict=True)
-        _require(root not in resolved.parents and resolved.is_file(),
+        _require((root is None or root not in resolved.parents) and resolved.is_file(),
                  "Retained timing status must be independently read from T4 outside the audit package")
         with resolved.open("rb") as stream:
             raw = stream.read(32_769)
@@ -318,9 +318,10 @@ def _retained_timing_subtotal(record, records, authenticated_cancellations):
     attempts = record["attempt_records"]
     missing = [attempt for attempt in attempts if attempt["elapsed_seconds"] is None]
     measured = [attempt for attempt in attempts if attempt["elapsed_seconds"] is not None]
+    amounts = [attempt["elapsed_seconds"] for attempt in measured]
     _require(measured and all(attempt["status"] != "unknown" for attempt in measured)
-             and Decimal(str(record["elapsed_seconds"])) ==
-             sum(Decimal(str(attempt["elapsed_seconds"])) for attempt in measured),
+             and (Decimal(str(record["elapsed_seconds"])) == sum(Decimal(str(value)) for value in amounts)
+                  or record["elapsed_seconds"] == sum(amounts)),
              "Retained timing subtotal must exactly match all measured attempts")
     proofs = []
     for attempt in missing:
@@ -1498,7 +1499,8 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
         request = "morning-" + metadata["date"].replace("-", "") + "-r1"
         try:
             result["editor_publication"] = audit_editor_publication(
-                read, attempts[-1]["result_sha256"], draft_bytes, metadata["date"], request, metadata["inputs"]["prompt_commit"])
+                read, attempts[-1]["result_sha256"], draft_bytes, metadata["date"], request,
+                metadata["inputs"]["prompt_commit"], attempts[-1])
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise BriefError(f"Invalid settled Editor publication evidence: {exc}") from exc
     _require(not timing_subtotals or timing_provenance is not None,

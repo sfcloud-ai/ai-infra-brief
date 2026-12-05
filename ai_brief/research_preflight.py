@@ -172,10 +172,12 @@ def _prior_source_inventory(manifest, payload, declared_sources, directory):
             remaining[key] -= 1
         else:
             additions.append(row)
-    cancellations = prior_document.get("source_cancellations", [])
-    _require(payload.get("source_cancellations", cancellations) == cancellations,
-             "Research continuation changed frozen source cancellations")
-    return {**payload, "sources": [*prior, *additions], "source_cancellations": cancellations}
+    ledger_fields = {key: prior_document[key] for key in ("source_cancellations", "plan_sha256", "inputs_sha256")
+                     if key in prior_document}
+    _require(all(key not in payload or key in ledger_fields and payload[key] == ledger_fields[key]
+                 for key in ("source_cancellations", "plan_sha256", "inputs_sha256")),
+             "Research continuation changed frozen cancellation or ledger evidence")
+    return {**payload, **ledger_fields, "sources": [*prior, *additions]}
 
 
 def _validate_native_outputs(stage_result, result_path, result_hash, findings_path, findings_hash, snapshot):
@@ -258,17 +260,42 @@ def _bind_frozen_cancellations(stage_input, sources, source_artifacts):
     _require(observed == set(declared), "Research snapshot omits a frozen source cancellation")
 
 
+def _bind_source_records(staged_input, snapshot, for_editor):
+    native = {}
+    for row in staged_input["sources"]:
+        operation = row.get("operation_id")
+        result = row.get("result_sha256")
+        if operation is None or result is None:
+            _require(not for_editor, "Editor preflight requires the complete frozen native source inventory")
+            continue
+        _require(operation not in native, "Frozen native source inventory repeats an operation")
+        native[operation] = (row["input_sha256"], result, row["body_sha256"])
+    if not native:
+        return
+    records = snapshot.get("source_records")
+    _require(isinstance(records, dict) and len(records) == len(native),
+             "Research findings source inventory differs from frozen operations")
+    inventory = {}
+    for item in records.values():
+        operation = item.get("operation_id") if isinstance(item, dict) else None
+        _require(isinstance(operation, str) and operation in native and operation not in inventory,
+                 "Research findings repeats or changes a frozen source operation")
+        inventory[operation] = tuple(item.get(key) for key in ("input_sha256", "result_sha256", "body_sha256"))
+    _require(inventory == native, "Research findings source inventory digest differs from frozen operations")
+
+
 def _verified_research_timing(document, stage_input, snapshot, stage_result, result_hash, source_artifacts,
                               grant_receipts, status_paths, for_editor):
     request = document["request_id"]
     subtotals = [source for source in snapshot["sources"] if source["elapsed_seconds"] is not None
                  and any(attempt["elapsed_seconds"] is None for attempt in source["attempt_records"])]
-    if not grant_receipts and not status_paths:
+    if not subtotals and not for_editor:
+        _require(not grant_receipts and not status_paths, "Timing proof requires a source subtotal or Editor preflight")
         return set()
+    _require(status_paths and (not subtotals or source_artifacts is not None),
+             "Timing proof requires the original settled Research result or frozen subtotal evidence")
     # 只读取来源归档目录外独立获取的 T4 回执。
-    _require(subtotals and source_artifacts is not None,
-             "Retained timing proof requires a source subtotal and frozen source artifacts")
-    root = source_artifacts.resolve(strict=True)
+    root = source_artifacts.resolve(strict=True) if source_artifacts is not None else None
     cancellation_count = sum(attempt["elapsed_seconds"] is None for source in subtotals
                              for attempt in source["attempt_records"])
     _require(len(grant_receipts) <= cancellation_count, "Too many independent grant receipts")
@@ -279,7 +306,7 @@ def _verified_research_timing(document, stage_input, snapshot, stage_result, res
              and head[:2] == (plan, inputs) and stage_result.get("grant_transport") == "t4_direct_control_v1",
              "Retained timing does not match the frozen direct research plan and inputs")
     grants = _independent_grants(grant_receipts, root, request)
-    frozen = stage_input.get("source_cancellations")
+    frozen = stage_input.get("source_cancellations", [])
     _require(isinstance(frozen, list) and all(isinstance(row, dict) and isinstance(row.get("operation_id"), str)
                                              for row in frozen), "Frozen cancellation evidence required")
     frozen_by_id = {row["operation_id"]: row for row in frozen}
@@ -409,9 +436,10 @@ def _preflight_research(input_path, payload, result, findings, for_editor, sourc
         _require(source["content_sha256"] == (last["body_sha256"] if last is not None else None),
                  "Research snapshot final response differs from its frozen attempt")
     _require(not any(frozen_attempts.values()), "Research snapshot omits a frozen source attempt")
+    _bind_source_records(staged_input, snapshot, for_editor)
     _bind_frozen_cancellations(staged_input, retained.values(), source_artifacts)
     queries = snapshot["discovery"]["queries"]
-    current = {}
+    current = defaultdict(lambda: defaultdict(list))
     used_attempts = set()
     for query in queries:
         source = retained.get(query["source_id"])
@@ -429,13 +457,18 @@ def _preflight_research(input_path, payload, result, findings, for_editor, sourc
                  and (status != "ok" or fingerprint is not None),
                  "Discovery query has no retained response")
         if query["mode"] == "current":
-            current.setdefault(query["family"], set()).add(source["id"])
+            current[query["family"]][source["id"]].append({
+                **source, "status": status, "attempts": 1,
+                "attempt_records": [source["attempt_records"][query["attempt"] - 1]],
+                "content_sha256": fingerprint,
+            })
     for key, check in snapshot["checks"].items():
         _require(all(source_id in retained for source_id in check["source_ids"]),
                  "Research coverage links an absent source")
-        matching = [retained[ref] for ref in check["source_ids"]
-                    if (ref in current.get(key, ()) if key in CHECKS
-                        else source_matches(key, retained[ref]["url"]))]
+        if key in CHECKS:
+            matching = [attempt for ref in check["source_ids"] for attempt in current[key][ref]]
+        else:
+            matching = [retained[ref] for ref in check["source_ids"] if source_matches(key, retained[ref]["url"])]
         if check["status"] in ("checked", "no_qualifying_items"):
             _require(any(executed_source_status(source) == "ok" for source in matching),
                      f"Research coverage has no matching successful evidence: {key}")
