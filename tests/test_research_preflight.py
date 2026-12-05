@@ -1,8 +1,11 @@
 """Local handoff schema regression; no model, transport or publication."""
 
+from base64 import b64encode
 from copy import deepcopy
 import hashlib
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from ai_brief.research_preflight import preflight_research
@@ -186,13 +189,62 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         return preflight_research(frozen, result=result, findings=findings, for_editor=for_editor)
 
     def result_files(self, snapshot, digest):
-        findings, output = self.write("findings.json", dict(snapshot, request_id=REQUEST, input_sha256=digest))
+        operation = "99999999-9999-4999-8999-999999999999"
+        findings, output = self.write("findings.json", dict(snapshot, request_id=REQUEST, input_sha256=digest,
+                                                    stage="research", operation_id=operation, source_records={}))
         result, _ = self.write("stage-result.json", {
             "stage": "research", "request_id": REQUEST, "stage_status": "partial",
-            "input_sha256": digest, "output_sha256": output,
-            "outputs": [{"name": "findings.json", "sha256": output}],
+            "operation_id": operation, "elapsed_seconds": 1, "input_sha256": digest, "output_sha256": output,
+            "outputs": [{"name": "findings.json", "sha256": output, "bytes": findings.stat().st_size,
+                         "path": f"research/{operation}/findings.json"}],
         })
         return findings, result
+
+    def test_native_output_descriptors_are_verified_before_handoff(self):
+        frozen, digest = self.write("native.json", {"request_id": REQUEST, "stage": "research", "sources": self.source_rows})
+        findings, result = self.result_files(self.snapshot, digest)
+        original = json.loads(result.read_bytes())
+        native = original["outputs"][0]
+        extra, output = self.write("candidates.json", {"items": []})
+        extra_descriptor = {"name": extra.name, "path": native["path"].replace("findings.json", extra.name),
+                            "bytes": extra.stat().st_size, "sha256": output}
+        for change, reason in (
+            ({"operation_id": None}, "native Research operation"),
+            ({"outputs": [{**native, "path": "../findings.json"}]}, "output descriptor"),
+            ({"outputs": [{**native, "bytes": True}]}, "output descriptor"),
+            ({"outputs": [native, {**extra_descriptor, "sha256": "0" * 64}]}, "descriptor fingerprint"),
+        ):
+            _, _ = self.write(result.name, {**original, **change})
+            with self.assertRaisesRegex(BriefError, reason):
+                preflight_research(frozen, result=result, findings=findings)
+        self.write(result.name, {**original, "outputs": [native, extra_descriptor]})
+        self.assertEqual(preflight_research(frozen, result=result, findings=findings)["preflight"], "snapshot")
+
+    def test_retry_and_discovery_cannot_borrow_another_response(self):
+        query = self.snapshot["discovery"]["queries"][0]
+        source = next(item for item in self.snapshot["sources"] if item["id"] == query["source_id"])
+        prior = source["content_sha256"]
+        new_hash = "e" * 64
+        frozen = next(row for row in self.source_rows if row["url"] == source["url"])
+        seconds = frozen["elapsed_seconds"] + 1
+        self.source_rows.append({**frozen, "body_sha256": new_hash, "elapsed_seconds": seconds})
+        source["attempt_records"].append({**source["attempt_records"][-1], "elapsed_seconds": seconds})
+        source["attempts"] += 1
+        source["elapsed_seconds"] = frozen["elapsed_seconds"] + seconds
+        with self.assertRaisesRegex(BriefError, "final response differs"):
+            self.verify(self.snapshot)
+        source["content_sha256"] = new_hash
+        self.assertEqual(self.verify(self.snapshot)["preflight"], "snapshot")
+        query.update(attempt=2, response_sha256=prior)
+        with self.assertRaisesRegex(BriefError, "no retained response"):
+            self.verify(self.snapshot)
+        query["response_sha256"] = new_hash
+        self.assertEqual(self.verify(self.snapshot)["preflight"], "snapshot")
+
+    def test_missing_evidence_diagnostic_does_not_echo_paths(self):
+        private = self.root / "private-input-identity"
+        with self.assertRaisesRegex(BriefError, "^Cannot read private Research preflight evidence$"):
+            preflight_research(private)
 
     def test_archive_snapshot_requires_actual_attempt_records_and_discovery(self):
         old = deepcopy(self.snapshot)
@@ -258,6 +310,87 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         source["elapsed_seconds"] = None
         source["timing_unavailable_reason"] = "One retained reservation has no measured duration"
         self.assertEqual(self.verify(self.snapshot, for_editor=True)["preflight"], "snapshot")
+
+    def test_historical_subtotal_needs_both_original_t4_observations(self):
+        source = self.snapshot["sources"][0]
+        op = "f536940f-ddde-417a-8dd0-a160e468df88"
+        grant_id = "17775c9d-7c4d-4e44-83bf-dadc928fd185"
+        input_hash = source_identity(source["url"])["hash"]
+        plan = json.dumps({"request_id": REQUEST}).encode()
+        ledger = dict(request_id=REQUEST, plan_hash=hashlib.sha256(plan).hexdigest(),
+                      inputs_hash="a" * 64, owner_id="fixed-owner", epoch=1, revision=5)
+        grant = dict(request_id=REQUEST, command_id=grant_id, command_sha256="b" * 64, dispatch_granted=True,
+                     run={**ledger, "lease_until": 1790000060000},
+                     operations=[dict(operation_id=op, input_sha256=input_hash)],
+                     direct_grant=dict(transport="t4_direct_control_v1", issued_at="1790000000.000000",
+                                       dispatch_deadline_ms=1790000060000))
+        def envelope(result):
+            return {"type": "control_observed", "result": result}
+
+        raw_grant = (json.dumps(envelope(grant), separators=(",", ":")) + "\n").encode()
+        grant_hash = hashlib.sha256(raw_grant).hexdigest()
+        (self.root / (grant_hash + ".json")).write_bytes(raw_grant)
+        observation = self.artifact(dict(artifact_kind="local_dispatch_observation_not_settlement",
+                                         status="not_dispatched_grant_expired", request_id=REQUEST, operation_ids=[op],
+                                         dispatch_started=False, source_requests=0, command_id=grant_id,
+                                         receipt_ts="1790000000.000000", observed_at="2026-09-21T15:00:00+00:00"))
+        digest = self.artifact(dict(schema_version="source_not_dispatched_v1", request_id=REQUEST,
+                                    operation_id=op, url=source["url"], input_sha256=input_hash,
+                                    status="not_dispatched", dispatch_started=False, source_requests=0,
+                                    elapsed_seconds=None, reserved_seconds=30, observation_sha256=observation,
+                                    grant_command_id=grant_id, grant_receipt_ts="1790000000.000000",
+                                    grant_transport="t4_direct_control_v1", grant_receipt_sha256=grant_hash))
+        source["attempts"] += 1
+        source["attempt_records"].insert(0, dict(status="not_dispatched", elapsed_seconds=None, reserved_seconds=30,
+                                                 error="Timed out before dispatch", timing_unavailable_reason="Retained",
+                                                 operation_id=op, not_dispatched_evidence_sha256=digest))
+        cancellation = dict(operation_id=op, not_dispatched_evidence_sha256=digest,
+                            settlement={"args": {"archive_sha256": "e" * 64}})
+        frozen, frozen_hash = self.write("frozen.json", dict(request_id=REQUEST, stage="research", sources=self.source_rows,
+                                   plan_sha256=ledger["plan_hash"], inputs_sha256=ledger["inputs_hash"],
+                                   source_cancellations=[cancellation]))
+        findings, stage = self.result_files(self.snapshot, frozen_hash)
+        output = json.loads(stage.read_bytes()) | dict(grant_transport="t4_direct_control_v1",
+                                                       finished_at="2026-11-01T00:00:00Z", reserved_seconds=60)
+        stage, stage_hash = self.write(stage.name, output)
+        zero_op = dict(operation_id=op, request_id=REQUEST, kind="source", input_hash=input_hash,
+                       phase="acknowledged", elapsed_seconds=None, reserved_seconds=30,
+                       result_archive="e" * 64, result_file=digest)
+        research_op = dict(operation_id=output["operation_id"], request_id=REQUEST, kind="model", operation_key="research",
+                           input_hash=frozen_hash, phase="acknowledged", result_file=stage_hash,
+                           elapsed_seconds=1, reserved_seconds=60, result_archive="f" * 64)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            grant_path = root / "readback.json"
+            status = root / "source.json"
+            research = root / "research.json"
+            witness = dict(request_id=REQUEST, status="observed", original_command_id=grant_id,
+                           original_hash=grant["command_sha256"], original_grant_receipt_sha256=grant_hash,
+                           original_result={**grant, "dispatch_granted": False})
+            grant_path.write_text(json.dumps(envelope(witness)), encoding="utf-8")
+
+            def write_status(path, row):
+                path.write_text(json.dumps(envelope(dict(status="observed", command_transport="t4_direct_control_v1",
+                    request_id=REQUEST, run=ledger, plan_base64=b64encode(plan).decode(), operations=[row]))), encoding="utf-8")
+
+            def verify(pages, editor=True):
+                return preflight_research(frozen, result=stage, findings=findings, source_artifacts=self.root,
+                                          grant_receipts=(grant_path,), retained_timing_status=pages, for_editor=editor)
+
+            write_status(status, zero_op)
+            write_status(research, research_op)
+            self.assertEqual(verify((status,), editor=False)["preflight"], "snapshot")
+            self.assertFalse(verify((status, research))["delivery_allowed"])
+            with self.assertRaisesRegex(BriefError, "original settled Research result"):
+                verify((status,))
+            for field, replacement in (("reserved_seconds", 29), ("result_archive", "0" * 64), ("elapsed_seconds", 0)):
+                write_status(status, zero_op | {field: replacement})
+                with self.assertRaisesRegex(BriefError, "cancellation settlement|original independently read"):
+                    verify((status, research))
+            write_status(status, zero_op)
+            write_status(research, research_op | {"result_file": "0" * 64})
+            with self.assertRaisesRegex(BriefError, "original settled Research result"):
+                verify((status, research))
 
     def test_editor_preflight_does_not_upgrade_unattempted_coverage(self):
         old = deepcopy(self.snapshot)

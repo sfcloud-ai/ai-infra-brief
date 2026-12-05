@@ -39,6 +39,10 @@ def main(argv=None):
     preflight.add_argument("--source-artifacts", type=Path, help="Folder of original source result and settle command files named by SHA-256")
     preflight.add_argument("--result", type=Path)
     preflight.add_argument("--findings", type=Path)
+    preflight.add_argument("--grant-receipt", type=Path, action="append", default=[],
+                           help="Independent T4 receipt for a retained cancellation grant")
+    preflight.add_argument("--retained-timing-status", type=Path, action="append", default=[],
+                           help="Independent one-operation T4 status page for a retained cancellation or settled Research")
     preflight.add_argument("--for-editor", action="store_true", help="Require attempted coverage before first-edition editing")
     sources = commands.add_parser("source-followup", help="Plan the next source batch from retained native receipts")
     sources.add_argument("ledger", type=Path)
@@ -57,7 +61,8 @@ def main(argv=None):
                                     historical_unpinned=args.historical_unpinned)
         elif args.command == "preflight-research":
             result = preflight_research(args.input, payload=args.payload, result=args.result, findings=args.findings,
-                                        for_editor=args.for_editor, source_artifacts=args.source_artifacts)
+                                        for_editor=args.for_editor, source_artifacts=args.source_artifacts,
+                                        grant_receipts=args.grant_receipt, retained_timing_status=args.retained_timing_status)
         elif args.command == "source-followup":
             result = source_followup(args.ledger, args.operations, args.since)
         else:

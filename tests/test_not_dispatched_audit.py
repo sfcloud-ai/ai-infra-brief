@@ -1,4 +1,5 @@
 """合成的未发起请求证据；不操作生产环境或网络。"""
+from base64 import b64encode
 import hashlib
 import json
 from datetime import datetime
@@ -277,6 +278,35 @@ class NotDispatchedAuditTests(unittest.TestCase):
         frozen = prompt.read_bytes()+b"\nDelivery-Transport: t4_direct_v1\n"
         prompt.write_bytes(frozen)
         self.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(frozen).hexdigest()
+        draft = (self.root / "draft.json").read_bytes()
+        def descriptor(raw):
+            return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+        request_id = result["request_id"]
+        editor_id = str(uuid4())
+        name = f"reports/{self.audit['date']}/report.json"
+        bundle = json.dumps(dict(schema_version="1.0", request_id=request_id, repository="sfcloud-ai/ai-infra-reports",
+                                 expected_base_sha=self.audit["inputs"]["history_commit"],
+                                 prompt_commit_sha=self.audit["inputs"]["prompt_commit"],
+                                 files=[dict(path=name, sha256=descriptor(draft)["sha256"],
+                                             base64=b64encode(draft).decode())])).encode()
+        members = [dict(publication_path=name, **descriptor(draft))]
+        review_type = "in_stage_independent_fact_check"
+        editor_request = json.dumps(dict(stage="editor", review_type=review_type, request_id=request_id,
+                                         operation_id=editor_id, bundle=descriptor(bundle), draft=descriptor(draft),
+                                         files=members)).encode()
+        editor_grant = dict(epoch=1, grant_revision=20, grant_command_id=str(uuid4()), input_sha256="a" * 64)
+        signoff = json.dumps(dict(type=review_type, decision="facts_approved", request_id=request_id,
+                                  editor_operation_id=editor_id, editor_grant=editor_grant, publication_members=members,
+                                  exact_candidate={"editor-review-request.json": descriptor(editor_request),
+                                                   "ai-brief-bundle.json": descriptor(bundle), "draft.json": descriptor(draft)})).encode()
+        stage = json.dumps(dict(editor_grant, revision=editor_grant["grant_revision"], stage="editor",
+                                request_id=request_id, operation_id=editor_id, stage_status="ok", dispatch_started=True,
+                                bundle_sha256=descriptor(bundle)["sha256"], output_sha256=descriptor(draft)["sha256"],
+                                draft_sha256=descriptor(draft)["sha256"], independent_fact_check=descriptor(signoff))).encode()
+        for raw in (editor_request, bundle, signoff):
+            self.artifact(raw)
+        editor = next(call for call in self.audit["model_calls"] if call["stage"] == "editor")
+        editor["attempt_records"][-1]["result_sha256"] = self.artifact(stage)
         self.save()
         frozen_sha = hashlib.sha256(frozen).hexdigest()
         with self.assertRaisesRegex(BriefError, "frozen audit prompt fingerprint"):
@@ -290,7 +320,6 @@ class NotDispatchedAuditTests(unittest.TestCase):
                      original_result={**grant, "dispatch_granted":False})
         with TemporaryDirectory() as directory:
             receipt = Path(directory)/"readback.json"
-            from base64 import b64encode
             status = Path(directory)/"status.json"
             operation = dict(operation_id=result["operation_id"], request_id=result["request_id"],
                              kind="source", phase="acknowledged", input_hash=result["input_sha256"],

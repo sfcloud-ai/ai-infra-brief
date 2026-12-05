@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 import unittest
 
-from ai_brief.editor_review_binding import audit_editor_publication, bind_editor_review, _validate_operation_clock, _validate_publication_bundle
+from ai_brief.editor_review_binding import audit_editor_publication, bind_editor_review, seal_editor_archive, _validate_operation_clock, _validate_publication_bundle
 
 
 def encode(value):
@@ -73,6 +73,59 @@ class EditorReviewBindingTests(unittest.TestCase):
         short = result | {"end_monotonic_ns": "2000000000"}
         with self.assertRaisesRegex(ValueError, "operation clock"):
             _validate_operation_clock(grant, start, short, started, finished, 1)
+
+    def test_hosted_failure_preserves_measured_clock_and_never_binds_publication(self):
+        grant = self.grant | {
+            "operation_id": "5ecdb294-a073-4f58-88f3-ff09f3398e4c",
+            "editor_clock_version": 1, "reserved_seconds": 60, "receipt_sha256": "a" * 64,
+            "started_at": "2026-12-04T07:15:10+08:00", "deadline": "2026-12-04T07:15:00+08:00",
+        }
+        identity = {key: grant[key] for key in ("request_id", "operation_id", "input_sha256",
+                                                "grant_command_id", "epoch", "reserved_seconds")}
+        dispatch = {"status": "dispatch_consumed", "kind": "model", "key": "editor",
+                    "request_id": grant["request_id"], "operation_id": grant["operation_id"],
+                    "command_id": grant["grant_command_id"], "receipt_hash": grant["receipt_sha256"],
+                    "input_sha256": grant["input_sha256"], "reserved_seconds": 60}
+        start = encode(dict(identity, stage="editor", started_at=grant["started_at"], start_monotonic_ns="1000000000",
+                           native_dispatch=dispatch, clock="node_hrtime_v1", host_clock_version=1,
+                           execution_sha256="c"*64, grant_revision=grant["grant_revision"]))
+        finish_fields = dict(stage="editor", request_id=grant["request_id"], operation_id=grant["operation_id"],
+                             finished_at="2026-12-04T07:15:11+08:00", elapsed_seconds=1, end_monotonic_ns="2000000000")
+        finish = encode(dict(finish_fields, stage_start_sha256=meta(start)["sha256"]))
+        result = {**identity, **finish_fields, "stage_status": "timeout", "dispatch_started": True,
+                  "delivery_allowed": False, "report_date": "2026-12-04", "revision": grant["grant_revision"],
+                  "start_monotonic_ns": "1000000000", "started_at": grant["started_at"], "error": "Original Editor timed out"}
+        host_deadline = int(datetime.fromisoformat(grant["deadline"]).timestamp() * 1000)
+        receipts = {}
+        for phase, sample, seconds_before in (("start", start, 30), ("finish", finish, 29)):
+            h = sha256(f"brief-editor-clock-v1:{grant['operation_id']}:{phase}".encode()).hexdigest()
+            receipts[phase] = dict(status="editor_clock_committed", command_transport="t4_direct_control_v1", phase=phase,
+                                   operation_id=grant["operation_id"], request_id=grant["request_id"],
+                                   command_id=f"{h[:8]}-{h[8:12]}-4{h[13:16]}-8{h[17:20]}-{h[20:32]}",
+                                   dispatch_granted=False, clock_sha256=meta(sample)["sha256"],
+                                   clock_base64=b64encode(sample).decode(), committed_at_ms=host_deadline - seconds_before*1000,
+                                   execution_deadline_ms=host_deadline, lease_until_ms=host_deadline)
+        witness = dict(status="editor_clock_recovered", request_id=grant["request_id"],
+                       operation_id=grant["operation_id"], dispatch_granted=False, receipts=receipts)
+
+        def seal(output=result, proof=witness, **kwargs):
+            return seal_editor_archive(grant, None, None, None, None, {}, encode(output), stage_start=start,
+                                       stage_finish=finish, failed=True, host_clock_readback=encode(proof),
+                                       command_id="214b365c-cb3c-4811-aba7-f517361e085b", previous_sha256=None, **kwargs)
+
+        archive, receipt = seal()
+        self.assertEqual(receipt["elapsed_seconds"], 1)
+        files = json.loads(archive)["files"]
+        self.assertEqual({entry["path"].rsplit("/", 1)[-1] for entry in files},
+                         {"stage-start.json", "stage-finish.json", "stage-result.json", "clock-readback.json"})
+        self.assertTrue(all(entry["path"].startswith(f"editor/{grant['operation_id']}/") for entry in files))
+        for field, bad in (("committed_at_ms", host_deadline), ("clock_sha256", "b"*64), ("request_id", "morning-20261205-r1")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "clock commit"):
+                seal(proof={**witness, "receipts": {**receipts, "finish": {**receipts["finish"], field: bad}}})
+        with self.assertRaisesRegex(ValueError, "publication or signoff"):
+            seal(result | {"bundle_sha256": "b"*64})
+        with self.assertRaisesRegex(ValueError, "both original T4 clock commits"):
+            seal(proof=witness | {"receipts": {"start": receipts["start"]}})
 
     def test_exact_approved_revision(self):
         self.assertEqual(self.bind(), meta(encode(self.signoff))["sha256"])

@@ -146,7 +146,7 @@ v1.0、v1.1 保持原覆盖门槛。只有任务明确采用“发布已核实�
 
 从独立冻结的启动输入取 SHA。若有直连的未执行授权，逐条追加 `--grant-receipt /absolute/private/receipt.json`，逐笔读取同一修订的原生结算状态，单操作页用 `--retained-timing-status` 传入。核对原结果摘要和完整保留的预约秒数，两类回执都保存在包外。
 
-验证没有独立摘要的旧 Slack 留档时，单独运行 `ai-brief audit-research /absolute/private/task-directory --historical-unpinned`。
+验证没有独立摘要的旧 Slack 留档时，仍可运行 `ai-brief audit-research /absolute/private/task-directory`。冻结策略为直连的档案必须明确传入独立冻结的审计摘要。
 
 该命令只读文件、不联网、不发消息、不写投递账本。返回摘要不包含证据正文或模型信息：
 

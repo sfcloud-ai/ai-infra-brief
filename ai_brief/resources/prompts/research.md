@@ -7,7 +7,7 @@
 
 从 T4 查询原请求和取证检查点。只有授权 grant 仍有效时运行唯一研究；归档原研究证据并复核，再结算并将同一请求和哈希交给既有 Editor。
 
-冻结输入的来源数组使用 `sources` 和阶段续作的标准字段。Delivery 在发 Research reserve 前，用当期固定 Brief 执行 `python -m ai_brief preflight-research INPUT`。如为续作，同时传入 `--payload PAYLOAD`。嵌套原生来源或精简来源行使用 `--source-artifacts DIR` 读取按 SHA-256 命名的原始结果和结算命令，续作同时保留按摘要命名的原 Research 检查点结果和冻结输入；增量另保留每笔原始结算命令为 `OPERATION_ID.settle.json`，供核对归档与结果。只投影视图，保留冻结输入原字节。归档新 Research 的成功或部分结果前，再用同一入口传入 `--result STAGE_RESULT --findings FINDINGS`，核对其绑定的原输入、结算结果、候选、来源逐笔 `attempt_records`、覆盖和发现证据。保留实际输出和错误，核验失败的结果不能当作可交接的成功快照。
+冻结输入的来源数组使用 `sources` 和阶段续作的标准字段。Delivery 在发 Research reserve 前，用当期固定 Brief 执行 `python -m ai_brief preflight-research INPUT`。如为续作，同时传入 `--payload PAYLOAD`。嵌套原生来源或精简来源行使用 `--source-artifacts DIR` 读取按 SHA-256 命名的原始结果和结算命令，续作同时保留按摘要命名的原 Research 检查点结果和冻结输入；增量另保留每笔原始结算命令为 `OPERATION_ID.settle.json`，供核对归档与结果。只投影视图，保留冻结输入原字节。归档新 Research 的成功或部分结果前，再用同一入口传入 `--result STAGE_RESULT --findings FINDINGS`，核对其绑定的原输入、结算结果、候选、来源逐笔 `attempt_records`、覆盖和发现证据。预检从阶段结果同目录读三项已声明的原生输出并逐项核对长度、摘要和原操作路径。已有历史计时小计时，为相应未派发操作提供按原摘要保存的原件、从 T4 独立读取的 `--grant-receipt` 与单操作 `--retained-timing-status`，各文件只传一次。保留实际输出和错误，核验失败的结果不能当作可交接的成功快照。
 
 ## 六主题整期交付
 

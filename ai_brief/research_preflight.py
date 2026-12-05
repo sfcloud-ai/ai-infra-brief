@@ -1,6 +1,6 @@
 """Validate a new direct Research handoff before reservation or archival."""
 
-from collections import Counter
+from collections import Counter, defaultdict, deque
 import hashlib
 import re
 
@@ -9,13 +9,17 @@ from jsonschema import Draft202012Validator
 from .contracts import RESOURCE_ROOT, validate, validate_schema
 from .coverage import source_matches
 from .discovery import CHECKS, CONTRACT, executed_source_status
-from .research_audit import MAX_PACKAGE_BYTES, _json, _require, _validate_attempt_aggregate
+from .research_audit import (
+    MAX_PACKAGE_BYTES, _independent_grants, _json, _not_dispatched_observed,
+    _require, _retained_timing_subtotal, _timestamp_not_before, _timing_status_records, _validate_attempt_aggregate,
+)
 from .research_continuation import SHA, UUID, settled_research_input, valid_source_duration, validate_stage_input
 from .source_identity import source_identity
 from .storage import BriefError, read_json
 
 FIELDS = ("sources", "checks", "discovery")
 DIRECT_INPUT_MAX_BYTES = 512 * 1024
+NATIVE_MEMBER_MAX_BYTES = 8 * 1024 * 1024
 
 # Match the Reports archive event identity contract. Publication filenames
 # keep their own strict slug grammar; no alias rewrites the archived key.
@@ -172,7 +176,124 @@ def _prior_source_inventory(manifest, payload, declared_sources, directory):
     return {**payload, "sources": [*prior, *additions]}
 
 
-def preflight_research(input_path, *, payload=None, result=None, findings=None, for_editor=False, source_artifacts=None):
+def _validate_native_outputs(stage_result, result_path, findings_path, findings_hash, snapshot):
+    operation = stage_result.get("operation_id")
+    _require(isinstance(operation, str) and UUID.fullmatch(operation)
+             and valid_source_duration(stage_result.get("elapsed_seconds")),
+             "Invalid native Research operation or elapsed time")
+    _require((snapshot.get("operation_id") == operation and snapshot.get("stage") == "research"
+              and isinstance(snapshot.get("source_records"), dict))
+             or (isinstance(stage_result.get("source_checkpoint_sha256"), str)
+                 and SHA.fullmatch(stage_result["source_checkpoint_sha256"])
+                 and snapshot.get("source_checkpoint_sha256") == stage_result["source_checkpoint_sha256"]),
+             "Research findings do not bind the operation or original source checkpoint")
+    names = set()
+    total = result_path.stat().st_size
+    outputs = stage_result.get("outputs")
+    _require(isinstance(outputs, list) and 1 <= len(outputs) <= 3, "Invalid research output list")
+    for item in outputs:
+        name = item.get("name") if isinstance(item, dict) else None
+        _require(name in ("findings.json", "candidates.json", "editor-handoff.md") and name not in names
+                 and item.get("path") == f"research/{operation}/{name}"
+                 and type(item.get("bytes")) is int and 0 < item["bytes"] <= NATIVE_MEMBER_MAX_BYTES,
+                 "Invalid Research output descriptor")
+        path = result_path.parent / name
+        _require(name != "findings.json" or path.resolve() == findings_path.resolve(),
+                 "Research findings must be the original sibling output")
+        with path.open("rb") as stream:
+            raw = stream.read(item["bytes"] + 1)
+        _require(len(raw) == item["bytes"] and hashlib.sha256(raw).hexdigest() == item.get("sha256")
+                 and (name != "findings.json" or item["sha256"] == findings_hash),
+                 "Research output descriptor fingerprint or size differs")
+        total += len(raw)
+        names.add(name)
+    _require(total <= 12 * 1024 * 1024, "Research native checkpoint exceeds size limit")
+    _require("findings.json" in names, "Research findings descriptor required")
+
+
+def _verified_research_timing(document, stage_input, snapshot, stage_result, result_hash, source_artifacts,
+                              grant_receipts, status_paths, for_editor):
+    request = document["request_id"]
+    subtotals = [source for source in snapshot["sources"] if source["elapsed_seconds"] is not None
+                 and any(attempt["elapsed_seconds"] is None for attempt in source["attempt_records"])]
+    if not grant_receipts and not status_paths:
+        return set()
+    # Only import readback explicitly supplied from outside the source archive.
+    _require(subtotals and source_artifacts is not None,
+             "Retained timing proof requires a source subtotal and frozen source artifacts")
+    root = source_artifacts.resolve(strict=True)
+    cancellation_count = sum(attempt["elapsed_seconds"] is None for source in subtotals
+                             for attempt in source["attempt_records"])
+    _require(len(grant_receipts) <= cancellation_count, "Too many independent grant receipts")
+    records, head = _timing_status_records(status_paths, root, request, cancellation_count + int(for_editor))
+    plan = stage_input.get("plan_sha256")
+    inputs = stage_input.get("inputs_sha256")
+    _require(head is not None and all(isinstance(v, str) and SHA.fullmatch(v) for v in (plan, inputs))
+             and head[:2] == (plan, inputs) and stage_result.get("grant_transport") == "t4_direct_control_v1",
+             "Retained timing does not match the frozen direct research plan and inputs")
+    grants = _independent_grants(grant_receipts, root, request)
+    frozen = stage_input.get("source_cancellations")
+    _require(isinstance(frozen, list) and all(isinstance(row, dict) and isinstance(row.get("operation_id"), str)
+                                             for row in frozen), "Frozen cancellation evidence required")
+    frozen_by_id = {row["operation_id"]: row for row in frozen}
+    _require(len(frozen_by_id) == len(frozen), "Duplicate frozen source cancellation")
+    proved_sources, cancellations, used_grants = set(), set(), set()
+    for source in subtotals:
+        records_in_order = source["attempt_records"]
+        previous_observation = None
+        for index, attempt in enumerate(records_in_order):
+            if attempt["elapsed_seconds"] is not None:
+                continue
+            op = attempt.get("operation_id")
+            row = frozen_by_id.get(op)
+            proof = records.get(op)
+            settlement = row.get("settlement") if row else None
+            settle_args = settlement.get("args") if isinstance(settlement, dict) else None
+            _require(attempt["status"] == "not_dispatched" and row and proof and op not in cancellations
+                     and row.get("not_dispatched_evidence_sha256") == proof[0]["result_file"]
+                     and isinstance(settle_args, dict) and settle_args.get("archive_sha256") == proof[0]["result_archive"],
+                     "Retained timing does not match the frozen cancellation settlement")
+            observed, grant = _not_dispatched_observed(
+                attempt, source, request, lambda sha: _source_artifact(root, sha),
+                direct_transport=True, authoritative_grants=grants, settled=proof, timing_head=head,
+            )
+            _require(_timestamp_not_before(stage_result.get("finished_at"), observed, False)
+                     and (previous_observation is None or _timestamp_not_before(observed, previous_observation)),
+                     "Retained cancellation time does not follow the original attempt order")
+            retrieved_at = source["retrieved_at"]
+            if any(other["status"] != "not_dispatched" for other in records_in_order[index + 1:]):
+                _require(_timestamp_not_before(retrieved_at, observed), "Source retry retrieval precedes its retained cancellation")
+            else:
+                _require(_timestamp_not_before(observed, retrieved_at), "Trailing cancellation precedes its retained response")
+            previous_observation = observed
+            cancellations.add(op)
+            used_grants.add(grant)
+        _retained_timing_subtotal(source, records, cancellations)
+        proved_sources.add(source["id"])
+    if for_editor:
+        operation = stage_result["operation_id"]
+        settled = records.get(operation, ({}, None))[0]
+        _require(settled.get("kind") == "model" and settled.get("operation_key") == "research"
+                 and settled.get("result_file") == result_hash and settled.get("input_hash") == stage_result["input_sha256"]
+                 and settled.get("elapsed_seconds") == stage_result["elapsed_seconds"]
+                 and settled.get("reserved_seconds") == stage_result.get("reserved_seconds"),
+                 "Retained timing requires the original settled Research result")
+        cancellations.add(operation)
+    _require(cancellations == set(records) and used_grants == set(grants), "Unused retained timing proof")
+    return proved_sources
+
+
+def preflight_research(input_path, *, payload=None, result=None, findings=None, for_editor=False,
+                       source_artifacts=None, grant_receipts=(), retained_timing_status=()):
+    try:
+        return _preflight_research(input_path, payload, result, findings, for_editor, source_artifacts,
+                                   grant_receipts, retained_timing_status)
+    except (OSError, RuntimeError) as exc:
+        raise BriefError("Cannot read private Research preflight evidence") from exc
+
+
+def _preflight_research(input_path, payload, result, findings, for_editor, source_artifacts,
+                        grant_receipts, retained_timing_status):
     input_hash, document = _read(input_path, "frozen research input", DIRECT_INPUT_MAX_BYTES)
     request = document.get("request_id")
     _require(isinstance(request, str) and re.fullmatch(r"morning-\d{8}-r1", request)
@@ -202,38 +323,45 @@ def preflight_research(input_path, *, payload=None, result=None, findings=None, 
     receipt = {"request_id": request, "input_sha256": input_hash, "stage": "research", "preflight": "input"}
     if result is None:
         _require(not for_editor, "Editor preflight requires the settled research artifacts")
+        _require(not grant_receipts and not retained_timing_status, "Timing proof requires Research output")
         return receipt
-    result_hash, stage_result = _read(result, "research result")
-    findings_hash, snapshot = _read(findings, "research findings")
+    result_hash, stage_result = _read(result, "research result", NATIVE_MEMBER_MAX_BYTES)
+    findings_hash, snapshot = _read(findings, "research findings", NATIVE_MEMBER_MAX_BYTES)
     _require(stage_result.get("request_id") == snapshot.get("request_id") == request
              and stage_result.get("stage") == "research"
              and stage_result.get("input_sha256") == snapshot.get("input_sha256") == input_hash
              and stage_result.get("stage_status", stage_result.get("status")) in ("ok", "success", "partial")
              and stage_result.get("output_sha256") == findings_hash, "Research result does not bind the original input and findings")
-    outputs = stage_result.get("outputs")
-    _require(isinstance(outputs, list), "Invalid research output list")
-    descriptors = [item for item in outputs if isinstance(item, dict) and item.get("name") == "findings.json"]
-    _require(len(descriptors) == 1 and descriptors[0].get("sha256") == findings_hash,
-             "Research findings descriptor mismatch")
+    _validate_native_outputs(stage_result, result, findings, findings_hash, snapshot)
     _validate_snapshot(snapshot)
     retained = {row["id"]: row for row in snapshot["sources"]}
     _require(len(retained) == len(snapshot["sources"]), "Duplicate research source ID")
-    known = {(row.get("url"), row.get("body_sha256"), row.get("status")) for row in staged_input["sources"]}
-    attempts = Counter((row.get("url"), row.get("status"), row.get("elapsed_seconds")) for row in staged_input["sources"])
+    proved = _verified_research_timing(document, staged_input, snapshot, stage_result, result_hash, source_artifacts,
+                                       grant_receipts, retained_timing_status, for_editor)
+    frozen_attempts = defaultdict(deque)
+    for row in staged_input["sources"]:
+        frozen_attempts[row["url"]].append(row)
+    executed_attempts = {}
     for source in retained.values():
         records = source["attempt_records"]
         _require(source["attempts"] == len(records), "Research source attempt count differs")
-        measured_seconds = sum(attempt["elapsed_seconds"] for attempt in records if attempt["elapsed_seconds"] is not None)
-        _validate_attempt_aggregate(source["elapsed_seconds"], records, measured_seconds)
-        for attempt in records:
-            if attempt["status"] != "not_dispatched":
-                key = source["url"], attempt["status"], attempt["elapsed_seconds"]
-                _require(attempts[key] > 0, "Research snapshot attempts differ from its frozen input")
-                attempts[key] -= 1
-        _require(source["content_sha256"] is None
-                 or (source["url"], source["content_sha256"], executed_source_status(source)) in known,
-                 "Research snapshot contains evidence outside its frozen input")
-    _require(not any(attempts.values()), "Research snapshot omits a frozen source attempt")
+        if source["id"] not in proved:
+            measured = sum(attempt["elapsed_seconds"] for attempt in records if attempt["elapsed_seconds"] is not None)
+            _validate_attempt_aggregate(source["elapsed_seconds"], records, measured)
+        last = None
+        for index, attempt in enumerate(records, 1):
+            if attempt["status"] == "not_dispatched":
+                continue
+            queue = frozen_attempts[source["url"]]
+            _require(queue, "Research snapshot attempts differ from its frozen input")
+            row = queue.popleft()
+            _require((attempt["status"], attempt["elapsed_seconds"]) == (row["status"], row["elapsed_seconds"])
+                     and ("operation_id" not in attempt or attempt["operation_id"] == row.get("operation_id")),
+                     "Research snapshot attempts differ from its frozen input")
+            executed_attempts[(source["id"], index)] = last = row
+        _require(source["content_sha256"] == (last["body_sha256"] if last is not None else None),
+                 "Research snapshot final response differs from its frozen attempt")
+    _require(not any(frozen_attempts.values()), "Research snapshot omits a frozen source attempt")
     queries = snapshot["discovery"]["queries"]
     current = {}
     used_attempts = set()
@@ -249,7 +377,8 @@ def preflight_research(input_path, *, payload=None, result=None, findings=None, 
         if status == "not_dispatched":
             _require(fingerprint is None and not query["results"], "Undispatched discovery retained a response")
             continue
-        _require((source["url"], fingerprint, status) in known and (status != "ok" or fingerprint is not None),
+        _require(fingerprint == executed_attempts[identity]["body_sha256"]
+                 and (status != "ok" or fingerprint is not None),
                  "Discovery query has no retained response")
         if query["mode"] == "current":
             current.setdefault(query["family"], set()).add(source["id"])

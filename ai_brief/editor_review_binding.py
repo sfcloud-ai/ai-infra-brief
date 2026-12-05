@@ -1,8 +1,8 @@
 """将结算前的编辑结果与独立事实审核绑定。"""
 from base64 import b64decode, b64encode
 from datetime import datetime
-import math
 import re
+from sys import float_info
 from hashlib import sha256
 import json
 
@@ -52,7 +52,8 @@ def bind_editor_review(grant, review_request_bytes, signoff_bytes, bundle, draft
              "independent fact approval is required")
     started, signed, deadline = map(datetime.fromisoformat,
                                     (grant["started_at"], signoff["signed_at"], grant["deadline"]))
-    _require(all(t.tzinfo is not None for t in (started, signed, deadline)) and started <= signed < deadline,
+    _require(all(t.tzinfo is not None for t in (started, signed, deadline)) and started <= signed
+             and (grant.get("editor_clock_version") == 1 or signed < deadline),
              "fact approval is outside the original Editor operation")
     _validate_signed_members(request, signoff, review_request_bytes, bundle, draft, files)
     return sha256(signoff_bytes).hexdigest()
@@ -157,47 +158,93 @@ def _validate_operation_clock(grant, start_record, result, started, finished, el
     return native_timing
 
 
-def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, stage_result,
-                        *, stage_start, stage_finish=None, command_id, previous_sha256):
-    """将本地编辑结果打包，供现有的 T4 归档和结算流程使用。
+def _validate_host_clock_readback(raw, grant, stage_start, stage_finish):
+    """Validate the original clock commits read from the T4 journal."""
+    readback = json.loads(raw) if raw is not None else {}
+    operation = grant["operation_id"]
+    request = grant["request_id"]
+    _require(isinstance(readback, dict) and readback.get("status") == "editor_clock_recovered"
+             and readback.get("request_id") == request and readback.get("operation_id") == operation
+             and readback.get("dispatch_granted") is False and isinstance(readback.get("receipts"), dict)
+             and set(readback["receipts"]) == {"start", "finish"}, "Hosted Editor requires both original T4 clock commits")
+    receipts = readback["receipts"]
+    for phase, sample in (("start", stage_start), ("finish", stage_finish)):
+        receipt = receipts[phase]
+        h = sha256(f"brief-editor-clock-v1:{operation}:{phase}".encode()).hexdigest()
+        command_id = f"{h[:8]}-{h[8:12]}-4{h[13:16]}-8{h[17:20]}-{h[20:32]}"
+        _require(isinstance(receipt, dict) and receipt.get("status") == "editor_clock_committed"
+                 and receipt.get("command_transport") == "t4_direct_control_v1" and receipt.get("phase") == phase
+                 and receipt.get("operation_id") == operation and receipt.get("request_id") == request
+                 and receipt.get("command_id") == command_id and receipt.get("dispatch_granted") is False
+                 and receipt.get("clock_sha256") == _digest(sample)[0]
+                 and receipt.get("clock_base64") == b64encode(sample).decode("ascii")
+                 and all(type(receipt.get(key)) is int and 0 < receipt[key] < 10**16 for key in
+                         ("committed_at_ms", "execution_deadline_ms", "lease_until_ms"))
+                 and receipt["committed_at_ms"] < min(receipt["execution_deadline_ms"], receipt["lease_until_ms"]),
+                 "Hosted Editor T4 clock commit does not match the original sample or deadline")
+    start, finish = receipts["start"], receipts["finish"]
+    _require(start["execution_deadline_ms"] == finish["execution_deadline_ms"]
+             and start["committed_at_ms"] <= finish["committed_at_ms"]
+             and start["execution_deadline_ms"] <= start["committed_at_ms"] + grant["reserved_seconds"] * 1000,
+             "Hosted Editor T4 clock commits have inconsistent times")
 
-    此函数不派发、不结算、不签署，也不授予发布许可。
-    协调方须先取得原生授权和独立审核原件，
-    再用现有的 T4 归档与结算命令处理返回的归档包。
-    """
-    signoff_hash = bind_editor_review(grant, review_request, signoff, bundle, draft, files)
+
+def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, stage_result,
+                        *, stage_start, stage_finish=None, command_id, previous_sha256,
+                        host_clock_readback=None, failed=False):
+    """Pack an approved edition or a measured hosted failure for the existing T4 settlement."""
     result = json.loads(stage_result)
-    _require(result["stage"] == "editor" and result["dispatch_started"] is True
-             and result["stage_status"] in ("success", "ok")
-             and result["delivery_allowed"] is False
-             and result["request_id"] == grant["request_id"]
-             and result["operation_id"] == grant["operation_id"]
-             and result["epoch"] == grant["epoch"] and result["revision"] == grant["grant_revision"]
-             and result["input_sha256"] == grant["input_sha256"]
-             and result["grant_command_id"] == grant["grant_command_id"],
+    status = result.get("stage_status")
+    _require(result.get("stage") == "editor" and result.get("dispatch_started") is True
+             and result.get("delivery_allowed") is False
+             and result.get("request_id") == grant["request_id"]
+             and result.get("operation_id") == grant["operation_id"]
+             and result.get("epoch") == grant["epoch"] and result.get("revision") == grant["grant_revision"]
+             and result.get("input_sha256") == grant["input_sha256"]
+             and result.get("grant_command_id") == grant["grant_command_id"],
              "stage result does not match the original Editor operation")
-    approved, start, finish, limit = map(datetime.fromisoformat,
-        (json.loads(signoff)["signed_at"], result["started_at"], result["finished_at"], grant["deadline"]))
+    start, finish, limit = map(datetime.fromisoformat, (result["started_at"], result["finished_at"], grant["deadline"]))
     elapsed, reserved = result["elapsed_seconds"], grant["reserved_seconds"]
-    _require(start == datetime.fromisoformat(grant["started_at"]) and start <= approved <= finish < limit
-             and type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 < elapsed <= reserved
+    hosted = grant.get("editor_clock_version") == 1
+    _require(all(t.tzinfo is not None for t in (start, finish, limit))
+             and start == datetime.fromisoformat(grant["started_at"]) and start <= finish
+             and (hosted or finish < limit)
+             and type(elapsed) in (int, float) and 0 < elapsed <= min(reserved, float_info.max)
              and result["reserved_seconds"] == reserved,
              "stage result is outside the original Editor budget")
     start_record = json.loads(stage_start)
     native_timing = _validate_operation_clock(grant, start_record, result, start, finish, elapsed)
+    entries = {"stage-start.json": stage_start, "stage-result.json": stage_result}
     if stage_finish is not None or native_timing:
-        try:
-            timing = json.loads(stage_finish) if stage_finish is not None else None
-        except (ValueError, UnicodeError):
-            timing = None
+        timing = json.loads(stage_finish) if stage_finish is not None else None
         _require(isinstance(timing, dict) and timing.get("stage_start_sha256") == _digest(stage_start)[0]
                  and all(key in timing and key in result and timing[key] == result[key] for key in
                          ("stage", "request_id", "operation_id", "end_monotonic_ns", "finished_at", "elapsed_seconds")),
                  "Editor result does not match the immutable finish sample")
-    _require(result["bundle_sha256"] == _digest(bundle)[0]
-             and result["draft_sha256"] == result["output_sha256"] == _digest(draft)[0]
-             and _descriptor(result["independent_fact_check"]) == (signoff_hash, len(signoff)),
-             "stage result does not bind the approved bytes")
+        entries["stage-finish.json"] = stage_finish
+    if hosted:
+        _validate_host_clock_readback(host_clock_readback, grant, stage_start, stage_finish)
+        entries["clock-readback.json"] = host_clock_readback
+    else:
+        _require(host_clock_readback is None, "Unexpected hosted Editor clock readback")
+    if failed:
+        _require(hosted and status in ("failed", "timeout") and isinstance(result.get("error"), str)
+                 and result["error"].strip() and result.get("status", status) == status
+                 and result.get("outputs") in (None, []) and not files
+                 and all(value is None for value in (review_request, signoff, bundle, draft))
+                 and all(result.get(key) is None for key in
+                         ("output_sha256", "bundle_sha256", "draft_sha256", "independent_fact_check")),
+                 "Measured Editor failure cannot claim a publication or signoff")
+    else:
+        _require(status in ("success", "ok"), "Only successful Editor results may be packed with fact approval")
+        signoff_hash = bind_editor_review(grant, review_request, signoff, bundle, draft, files)
+        approved = datetime.fromisoformat(json.loads(signoff)["signed_at"])
+        _require(start <= approved <= finish and result["bundle_sha256"] == _digest(bundle)[0]
+                 and result["draft_sha256"] == result["output_sha256"] == _digest(draft)[0]
+                 and _descriptor(result["independent_fact_check"]) == (signoff_hash, len(signoff)),
+                 "stage result does not bind the approved bytes and review interval")
+        entries.update({"editor-review-request.json": review_request, "checks/independent-fact-review.json": signoff,
+                        "draft.json": draft, "ai-brief-bundle.json": bundle})
     request = re.fullmatch(r"morning-(\d{4})(\d{2})(\d{2})-r1", result["request_id"])
     uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
     _require(request and re.fullmatch(uuid, result["operation_id"]) and re.fullmatch(uuid, command_id)
@@ -207,11 +254,8 @@ def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, st
     report_date = "-".join(request.groups())
     _require(result["report_date"] == report_date, "Editor report date differs")
     prefix = f"editor/{result['operation_id']}/"
-    entries = {"stage-start.json": stage_start, "stage-result.json": stage_result, "editor-review-request.json": review_request,
-               "checks/independent-fact-review.json": signoff, "draft.json": draft, "ai-brief-bundle.json": bundle}
-    if stage_finish is not None:
-        entries["stage-finish.json"] = stage_finish
-    _validate_publication_bundle(bundle, draft, files, report_date, result["request_id"])
+    if not failed:
+        _validate_publication_bundle(bundle, draft, files, report_date, result["request_id"])
     # Publisher 可从不可变报告包恢复成员的原始字节。
     # 保留独立草稿的原始字节，因为原生 stage-result 按其哈希引用草稿。
     total = 0
@@ -275,6 +319,8 @@ def main(argv=None):
     parser.add_argument("archive_command_id")
     parser.add_argument("previous_sha256", help="Exact existing T4 head, or head-none")
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--host-clock-readback", type=Path, help="Independent T4 editor-clock-recover output")
+    parser.add_argument("--failed", action="store_true", help="Pack only a measured hosted failure; pass - for signoff")
     a = parser.parse_args(argv)
 
     def read(path, limit=8 * 1024 * 1024):
@@ -287,24 +333,32 @@ def main(argv=None):
     try:
         base = a.operation_dir
         grant = json.loads(read(a.grant_context, 32768))
-        review_request = read(base / "editor-review-request.json", 2 * 1024 * 1024)
-        signoff = read(a.audit_signoff, 2 * 1024 * 1024)
-        names = _members(json.loads(review_request)["files"])
-        _require(0 < len(names) <= 123, "invalid Editor publication file count")
-        files, total = {}, 0
-        edition = (base / "edition").absolute()
-        for name in names:
-            path = edition / name
-            _require(path.resolve().is_relative_to(edition), "invalid Editor publication path")
-            raw = read(path, min(8 * 1024 * 1024, 12 * 1024 * 1024 - total))
-            files[name] = raw
-            total += len(raw)
+        review_request = signoff = bundle = draft = None
+        files = {}
+        if a.failed:
+            _require(a.audit_signoff == Path("-"), "Measured Editor failure takes no signoff")
+        else:
+            review_request = read(base / "editor-review-request.json", 2 * 1024 * 1024)
+            signoff = read(a.audit_signoff, 2 * 1024 * 1024)
+            names = _members(json.loads(review_request)["files"])
+            _require(0 < len(names) <= 123, "invalid Editor publication file count")
+            total = 0
+            edition = (base / "edition").absolute()
+            for name in names:
+                path = edition / name
+                _require(path.resolve().is_relative_to(edition), "invalid Editor publication path")
+                raw = read(path, min(8 * 1024 * 1024, 12 * 1024 * 1024 - total))
+                files[name] = raw
+                total += len(raw)
+            bundle, draft = read(base / "ai-brief-bundle.json"), read(base / "draft.json")
         archive, receipt = seal_editor_archive(
-            grant, review_request, signoff, read(base / "ai-brief-bundle.json"), read(base / "draft.json"),
+            grant, review_request, signoff, bundle, draft,
             files, read(base / "stage-result.json"), stage_start=read(base / "stage-start.json", 32768),
             stage_finish=read(base / "stage-finish.json", 32768) if (base / "stage-finish.json").is_file() else None,
             command_id=a.archive_command_id,
             previous_sha256=None if a.previous_sha256 == "head-none" else a.previous_sha256,
+            host_clock_readback=read(a.host_clock_readback, 32768) if a.host_clock_readback else None,
+            failed=a.failed,
         )
         with NamedTemporaryFile(mode="wb", dir=a.archive.parent, delete=False) as candidate:
             scratch = Path(candidate.name)

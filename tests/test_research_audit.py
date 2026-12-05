@@ -715,7 +715,7 @@ class ResearchAuditTests(unittest.TestCase):
             self.save()
             output = StringIO()
             with redirect_stdout(output):
-                code = main(["--state-dir", str(self.root / "unused"), "audit-research", "--historical-unpinned", str(self.root)])
+                code = main(["--state-dir", str(self.root / "unused"), "audit-research", str(self.root)])
             self.assertEqual(code, expected)
             self.assertFalse(self.root.joinpath("unused").exists())
             self.assertNotIn("合成私有标记", output.getvalue())

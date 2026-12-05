@@ -86,8 +86,36 @@ def _validate_attempt_aggregate(elapsed, attempts, known):
         _require(elapsed + LAYERED_TIME_TOLERANCE >= known, "Cumulative duration is less than retained attempts")
 
 
-def _timing_status_records(paths, root, metadata, max_records):
-    request = "morning-" + metadata["date"].replace("-", "") + "-r1"
+def _independent_grants(paths, root, request):
+    authoritative_grants = {}
+    for path in paths:
+        resolved = Path(path).resolve(strict=True)
+        _require(root not in resolved.parents and resolved.is_file(),
+                 "Independent grant receipt must be read back from T4 outside the evidence package")
+        with resolved.open("rb") as f:
+            raw_receipt = f.read(32_769)
+        _require(len(raw_receipt) <= 32_768, "Independent grant receipt exceeds size limit")
+        receipt_envelope = _json(raw_receipt, "independent T4 grant receipt")
+        receipt_result = receipt_envelope.get("result") if isinstance(receipt_envelope, dict) else None
+        _require(isinstance(receipt_result, dict) and receipt_envelope.get("type") == "control_observed"
+                 and receipt_result.get("status") == "observed"
+                 and receipt_result.get("request_id") == request,
+                 "Independent receipt does not cover the frozen run")
+        key, digest = receipt_result.get("original_command_id"), receipt_result.get("original_grant_receipt_sha256")
+        _require(isinstance(key, str) and key not in authoritative_grants
+                 and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest),
+                 "Independent grant receipt identity required")
+        original_hash, original = receipt_result.get("original_hash"), receipt_result.get("original_result")
+        _require(isinstance(original_hash, str) and re.fullmatch(r"[a-f0-9]{64}", original_hash)
+                 and isinstance(original, dict) and original.get("command_sha256") == original_hash
+                 and original.get("command_id") == key and original.get("dispatch_granted") is False
+                 and original.get("request_id") == receipt_result["request_id"],
+                 "Independent receipt original command binding required")
+        authoritative_grants[key] = (digest, original)
+    return authoritative_grants
+
+
+def _timing_status_records(paths, root, request, max_records, *, plan_commits=None):
     _require(len(paths) <= max_records, "Too many retained timing status pages")
     records, head = {}, None
     for path in paths:
@@ -115,8 +143,9 @@ def _timing_status_records(paths, root, metadata, max_records):
             raise BriefError("Retained timing status has invalid original plan bytes") from exc
         plan = _json(raw_plan, "original timing plan")
         _require(isinstance(plan, dict) and hashlib.sha256(raw_plan).hexdigest() == run.get("plan_hash")
-                 and plan.get("request_id") == request and plan.get("prompt_commit_sha") == metadata["inputs"]["prompt_commit"]
-                 and plan.get("reports_commit_sha") == metadata["inputs"]["history_commit"],
+                 and plan.get("request_id") == request
+                 and (plan_commits is None or
+                      (plan.get("prompt_commit_sha"), plan.get("reports_commit_sha")) == plan_commits),
                  "Retained timing status plan differs from the original audit inputs")
         binding = tuple(run.get(key) for key in ("plan_hash", "inputs_hash", "owner_id", "epoch", "revision"))
         _require(all(value is not None for value in binding) and (head is None or head == binding),
@@ -138,6 +167,137 @@ def _matches_settled_cancellation(op, record, attempt):
             and op.get("input_hash") == source_identity(record["url"])["hash"]
             and op.get("result_file") == attempt["not_dispatched_evidence_sha256"]
             and op.get("reserved_seconds") == attempt["reserved_seconds"] > 0)
+
+
+def _timestamp_not_before(later, earlier, allow_precision=True):
+    """仅拒绝记录精度区间已确定反向的顺序，不虚构更细时间。"""
+    def lower(value):
+        parsed = _time(value)
+        match = re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.([0-9]+))?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value)
+        _require(match is not None, "Unsupported observation timestamp precision")
+        digits = match.group(1) if match and match.group(1) else ""
+        seconds = Decimal(int(parsed.replace(microsecond=0).timestamp()))
+        return seconds + Decimal("0." + (digits or "0")), Decimal(1).scaleb(-len(digits))
+    _require(isinstance(later, str) and isinstance(earlier, str), "Invalid audit timestamp")
+    with localcontext() as context:
+        context.prec = max(len(later), len(earlier)) + 20
+        late, precision = lower(later)
+        early, _ = lower(earlier)
+        return late + precision > early if allow_precision else late >= early
+
+
+def _not_dispatched_observed(attempt, record, request, read_artifact, *,
+                             direct_transport, authoritative_grants, settled=None, timing_head=None):
+    operation_id = attempt["operation_id"]
+    def artifact(sha):
+        data = read_artifact(sha)
+        _require(hashlib.sha256(data).hexdigest() == sha, "Not-dispatched evidence fingerprint mismatch")
+        return _json(data, "not-dispatched evidence")
+    result = artifact(attempt["not_dispatched_evidence_sha256"])
+    try:
+        expected_input = source_identity(record["url"])["hash"]
+        artifact_input = source_identity(result.get("url"))["hash"] if isinstance(result, dict) else None
+    except ValueError as exc:
+        raise BriefError("Unsupported source URL identity") from exc
+    _require(isinstance(result, dict) and set(result) - {"grant_receipt_sha256", "grant_transport"} == {"schema_version", "request_id", "operation_id", "url",
+                 "input_sha256", "status", "dispatch_started", "source_requests", "elapsed_seconds", "reserved_seconds",
+                 "observation_sha256", "grant_command_id", "grant_receipt_ts"}
+             and result.get("schema_version") == "source_not_dispatched_v1"
+             and result.get("request_id") == request and result.get("operation_id") == operation_id
+             and artifact_input == expected_input and result.get("input_sha256") == expected_input
+             and result.get("status") == "not_dispatched" and result.get("dispatch_started") is False
+             and type(result.get("source_requests")) is int and result["source_requests"] == 0
+             and result.get("elapsed_seconds") is None and type(result.get("reserved_seconds")) in (int, float)
+             and result.get("reserved_seconds") == attempt["reserved_seconds"],
+             "Not-dispatched evidence binding mismatch")
+    sha = result.get("observation_sha256")
+    _require(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha), "Not-dispatched observation fingerprint required")
+    observation = artifact(sha)
+    _require(isinstance(observation, dict)
+             and observation.get("artifact_kind") == "local_dispatch_observation_not_settlement"
+             and observation.get("status") == "not_dispatched_grant_expired"
+             and observation.get("request_id") == request
+             and isinstance(observation.get("operation_ids"), list) and operation_id in observation["operation_ids"]
+             and observation.get("dispatch_started") is False
+             and type(observation.get("source_requests")) is int and observation["source_requests"] == 0
+             and observation.get("command_id") == result.get("grant_command_id")
+             and observation.get("receipt_ts") == result.get("grant_receipt_ts"),
+             "Not-dispatched observation binding mismatch")
+    # 观察可覆盖比本次证据选择更大的批次，不强制补入无关来源。
+    # 全轮预算完整性由许可时的宿主机权威账本独立核对。
+    ids = observation["operation_ids"]
+    _require(all(isinstance(op, str) for op in ids) and len(ids) == len(set(ids)),
+             "Not-dispatched observation operation IDs must be unique")
+    receipt = result.get("grant_receipt_ts")
+    _require(isinstance(receipt, str) and re.fullmatch(r"[0-9]{10}\.[0-9]{6}", receipt)
+             and isinstance(result.get("grant_command_id"), str)
+             and re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", result["grant_command_id"]),
+             "Not-dispatched grant identity required")
+    deadline = float(receipt) + 60
+    direct = result.get("grant_transport") == "t4_direct_control_v1"
+    _require((not direct_transport and "grant_transport" not in result)
+             or (direct_transport and direct and "grant_receipt_sha256" in result),
+             "Not-dispatched evidence must match the frozen audit transport")
+    if "grant_receipt_sha256" in result:
+        grant_sha = result["grant_receipt_sha256"]
+        _require(isinstance(grant_sha, str) and re.fullmatch(r"[a-f0-9]{64}", grant_sha),
+                 "Not-dispatched grant receipt fingerprint required")
+        raw = read_artifact(grant_sha)
+        prefix = b"!ai-research control-receipt "
+        _require(hashlib.sha256(raw).hexdigest() == grant_sha,
+                 "Not-dispatched grant receipt fingerprint mismatch")
+        if direct:
+            proof = authoritative_grants.get(result["grant_command_id"])
+            _require(proof is not None and proof[0] == grant_sha,
+                     "Original grant bytes differ from the independently read T4 receipt")
+            _require(settled is not None and _matches_settled_cancellation(settled[0], record, attempt),
+                     "Direct no-dispatch evidence requires the original independently read T4 settlement")
+            grant_run = proof[1].get("run")
+            _require(isinstance(grant_run, dict)
+                     and (grant_run.get("plan_hash"), grant_run.get("inputs_hash")) == timing_head[:2],
+                     "Retained timing status and original grant must share their frozen plan and inputs")
+            _require(raw.startswith(b"{") and raw.endswith(b"}\n") and b"\x00" not in raw
+                     and raw.count(b"\n") == 1 and b"\r" not in raw,
+                     "Typed direct grant requires its original UTF-8 wire bytes")
+            try:
+                envelope = _json(raw.decode("utf-8"), "direct original grant receipt")
+                compact = (json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                _require(raw == compact, "Typed direct grant requires its original compact wire bytes")
+            except UnicodeError as exc:
+                raise BriefError("Typed direct grant requires UTF-8") from exc
+            _require(isinstance(envelope, dict) and set(envelope) == {"type", "result"}
+                     and envelope.get("type") == "control_observed" and isinstance(envelope.get("result"), dict),
+                     "Typed direct grant envelope required")
+            grant = envelope["result"]
+            _require(proof[1] == {**grant, "dispatch_granted": False},
+                     "Independently read T4 result differs from the archived grant")
+            grant_meta = grant.get("direct_grant")
+            _require(isinstance(grant_meta, dict) and grant_meta.get("transport") == "t4_direct_control_v1"
+                     and grant_meta.get("issued_at") == receipt
+                     and type(grant_meta.get("dispatch_deadline_ms")) is int
+                     and float(receipt) * 1000 <= grant_meta["dispatch_deadline_ms"] < 10**16,
+                     "Typed direct grant time differs")
+            deadline = min(deadline, grant_meta["dispatch_deadline_ms"] / 1000)
+        else:
+            _require(raw.startswith(prefix), "Original Slack grant receipt prefix mismatch")
+            grant = _json(raw[len(prefix):], "original grant receipt")
+        _require(isinstance(grant, dict) and grant.get("request_id") == request
+                 and grant.get("command_id") == result["grant_command_id"]
+                 and grant.get("dispatch_granted") is True
+                 and not grant.get("replayed") and not grant.get("grant_expired")
+                 and isinstance(grant.get("operations"), list)
+                 and any(isinstance(op, dict) and op.get("operation_id") == operation_id
+                         and op.get("input_sha256") == expected_input for op in grant["operations"])
+                 and isinstance(grant.get("run"), dict), "Not-dispatched grant receipt binding mismatch")
+        lease = grant["run"].get("lease_until")
+        _require(type(lease) in (int, float) and 0 < lease < 10**16,
+                 "Not-dispatched original grant lease required")
+        deadline = min(deadline, lease / 1000)
+    _timestamp_not_before(observation.get("observed_at"), observation.get("observed_at"))
+    observed = _time(observation.get("observed_at"))
+    _require(observed.timestamp() >= max(deadline, float(receipt)),
+             "Not-dispatched observation must follow grant expiry")
+    return observation["observed_at"], result["grant_command_id"] if direct else None
 
 
 def _retained_timing_subtotal(record, records, authenticated_cancellations):
@@ -261,7 +421,7 @@ def _url(value):
 def validate_audit(directory, *, edition_migration=None, grant_receipts=(), expected_audit_prompt_sha256=None,
                    historical_unpinned=False, retained_timing_status=()):
     """验证文件绑定及审计一致性；所有文件错误均隐去私有路径。"""
-    _require((expected_audit_prompt_sha256 is not None) != historical_unpinned,
+    _require(expected_audit_prompt_sha256 is None or not historical_unpinned,
              "Pass an independent frozen audit prompt fingerprint, or explicitly select historical verification")
     try:
         return _validate_audit(directory, edition_migration, grant_receipts, expected_audit_prompt_sha256,
@@ -299,7 +459,7 @@ class _SourceTexts:
 
 
 def _validate_audit(directory, edition_migration=None, grant_receipts=(), expected_audit_prompt_sha256=None,
-                    historical_unpinned=False, retained_timing_status=()):
+                    retained_timing_status=()):
     """只读检查；通过不等于证实事实或允许公开私有材料。"""
     root = Path(directory).resolve(strict=True)
     total = 0
@@ -498,7 +658,6 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                  "Audit prompt differs from the independent frozen launch fingerprint")
     _require(not direct_transport or expected_audit_prompt_sha256 is not None,
              "Direct run requires the independent frozen audit prompt fingerprint")
-    authoritative_grants = {}
     used_grant_receipts = set()
     _require(direct_transport or not grant_receipts, "Independent direct grants are not permitted on a legacy run")
     attempt_count = sum(
@@ -509,33 +668,14 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
     _require(len(grant_receipts) <= attempt_count, "Too many independent grant receipts")
     _require(not retained_timing_status or direct_transport and layered_budget and page_scope is None,
              "Retained timing compatibility only applies to a frozen direct first edition")
-    timing_status, timing_head = _timing_status_records(retained_timing_status, root, metadata, attempt_count + 1)
+    request = "morning-" + metadata["date"].replace("-", "") + "-r1"
+    timing_status, timing_head = _timing_status_records(
+        retained_timing_status, root, request, attempt_count + 1,
+        plan_commits=(metadata["inputs"]["prompt_commit"], metadata["inputs"]["history_commit"]),
+    )
     timing_subtotals = {}
     used_cancellation_status = set()
-    for path in grant_receipts:
-        resolved = Path(path).resolve(strict=True)
-        _require(root not in resolved.parents and resolved.is_file(),
-                 "Independent grant receipt must be read back from T4 outside the evidence package")
-        with resolved.open("rb") as f:
-            raw_receipt = f.read(32_769)
-        _require(len(raw_receipt) <= 32_768, "Independent grant receipt exceeds size limit")
-        receipt_envelope = _json(raw_receipt, "independent T4 grant receipt")
-        receipt_result = receipt_envelope.get("result") if isinstance(receipt_envelope, dict) else None
-        _require(isinstance(receipt_result, dict) and receipt_envelope.get("type") == "control_observed"
-                 and receipt_result.get("status") == "observed"
-                 and receipt_result.get("request_id") == "morning-" + metadata["date"].replace("-", "") + "-r1",
-                 "Independent receipt does not cover the frozen run")
-        key, digest = receipt_result.get("original_command_id"), receipt_result.get("original_grant_receipt_sha256")
-        _require(isinstance(key, str) and key not in authoritative_grants
-                 and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest),
-                 "Independent grant receipt identity required")
-        original_hash, original = receipt_result.get("original_hash"), receipt_result.get("original_result")
-        _require(isinstance(original_hash, str) and re.fullmatch(r"[a-f0-9]{64}", original_hash)
-                 and isinstance(original, dict) and original.get("command_sha256") == original_hash
-                 and original.get("command_id") == key and original.get("dispatch_granted") is False
-                 and original.get("request_id") == receipt_result["request_id"],
-                 "Independent receipt original command binding required")
-        authoritative_grants[key] = (digest, original)
+    authoritative_grants = _independent_grants(grant_receipts, root, request)
     whole_edition = b"Group-Delivery: complete_six_topics_v1" in audit_prompt.splitlines()
     require_complete_first = whole_edition or metadata["date"] >= "2026-11-19"
     frozen_cap = whole_edition and layered_budget and b"Evidence-Package: whole_edition_32mb_v1" in audit_prompt.splitlines()
@@ -604,145 +744,23 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
     cancelled_operations = set()
     cancelled_observations = {}
 
-    def timestamp_not_before(later, earlier, allow_precision=True):
-        """仅拒绝记录精度区间已确定反向的顺序，不虚构更细时间。"""
-        def lower(value):
-            parsed = _time(value)
-            match = re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.([0-9]+))?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value)
-            _require(match is not None, "Unsupported observation timestamp precision")
-            digits = match.group(1) if match and match.group(1) else ""
-            seconds = Decimal(int(parsed.replace(microsecond=0).timestamp()))
-            return seconds + Decimal("0." + (digits or "0")), Decimal(1).scaleb(-len(digits))
-        _require(isinstance(later, str) and isinstance(earlier, str), "Invalid audit timestamp")
-        with localcontext() as context:
-            context.prec = max(len(later), len(earlier)) + 20
-            late, precision = lower(later)
-            early, _ = lower(earlier)
-            return late + precision > early if allow_precision else late >= early
-
-
     def retained_not_dispatched(attempt, record):
         operation_id = attempt["operation_id"]
         _require(operation_id not in cancelled_operations, "Duplicate not-dispatched operation")
         cancelled_operations.add(operation_id)
-        def artifact(sha):
-            data = read(f"stage_artifacts/{sha}.json", MAX_PACKAGE_BYTES)
-            _require(hashlib.sha256(data).hexdigest() == sha, "Not-dispatched evidence fingerprint mismatch")
-            return _json(data, "not-dispatched evidence")
-        result = artifact(attempt["not_dispatched_evidence_sha256"])
-        expected_request = "morning-" + metadata["date"].replace("-", "") + "-r1"
-        try:
-            expected_input = source_identity(record["url"])["hash"]
-            artifact_input = source_identity(result.get("url"))["hash"] if isinstance(result, dict) else None
-        except ValueError as exc:
-            raise BriefError("Unsupported source URL identity") from exc
-        _require(isinstance(result, dict) and set(result) - {"grant_receipt_sha256", "grant_transport"} == {"schema_version", "request_id", "operation_id", "url",
-                     "input_sha256", "status", "dispatch_started", "source_requests", "elapsed_seconds", "reserved_seconds",
-                     "observation_sha256", "grant_command_id", "grant_receipt_ts"}
-                 and result.get("schema_version") == "source_not_dispatched_v1"
-                 and result.get("request_id") == expected_request and result.get("operation_id") == operation_id
-                 and artifact_input == expected_input and result.get("input_sha256") == expected_input
-                 and result.get("status") == "not_dispatched" and result.get("dispatch_started") is False
-                 and type(result.get("source_requests")) is int and result["source_requests"] == 0
-                 and result.get("elapsed_seconds") is None and type(result.get("reserved_seconds")) in (int, float)
-                 and result.get("reserved_seconds") == attempt["reserved_seconds"],
-                 "Not-dispatched evidence binding mismatch")
-        sha = result.get("observation_sha256")
-        _require(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{64}", sha), "Not-dispatched observation fingerprint required")
-        observation = artifact(sha)
-        _require(isinstance(observation, dict)
-                 and observation.get("artifact_kind") == "local_dispatch_observation_not_settlement"
-                 and observation.get("status") == "not_dispatched_grant_expired"
-                 and observation.get("request_id") == expected_request
-                 and isinstance(observation.get("operation_ids"), list) and operation_id in observation["operation_ids"]
-                 and observation.get("dispatch_started") is False
-                 and type(observation.get("source_requests")) is int and observation["source_requests"] == 0
-                 and observation.get("command_id") == result.get("grant_command_id")
-                 and observation.get("receipt_ts") == result.get("grant_receipt_ts"),
-                 "Not-dispatched observation binding mismatch")
-        # 观察可覆盖比本次证据选择更大的批次，不强制补入无关来源。
-        # 全轮预算完整性由许可时的宿主机权威账本独立核对。
-        ids = observation["operation_ids"]
-        _require(all(isinstance(op, str) for op in ids) and len(ids) == len(set(ids)),
-                 "Not-dispatched observation operation IDs must be unique")
-        receipt = result.get("grant_receipt_ts")
-        _require(isinstance(receipt, str) and re.fullmatch(r"[0-9]{10}\.[0-9]{6}", receipt)
-                 and isinstance(result.get("grant_command_id"), str)
-                 and re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", result["grant_command_id"]),
-                 "Not-dispatched grant identity required")
-        deadline = float(receipt) + 60
-        direct = result.get("grant_transport") == "t4_direct_control_v1"
-        _require((not direct_transport and "grant_transport" not in result)
-                 or (direct_transport and direct and "grant_receipt_sha256" in result),
-                 "Not-dispatched evidence must match the frozen audit transport")
-        if "grant_receipt_sha256" in result:
-            grant_sha = result["grant_receipt_sha256"]
-            _require(isinstance(grant_sha, str) and re.fullmatch(r"[a-f0-9]{64}", grant_sha),
-                     "Not-dispatched grant receipt fingerprint required")
-            raw = read(f"stage_artifacts/{grant_sha}.json", MAX_PACKAGE_BYTES)
-            prefix = b"!ai-research control-receipt "
-            _require(hashlib.sha256(raw).hexdigest() == grant_sha,
-                     "Not-dispatched grant receipt fingerprint mismatch")
-            if direct:
-                proof = authoritative_grants.get(result["grant_command_id"])
-                _require(proof is not None and proof[0] == grant_sha,
-                         "Original grant bytes differ from the independently read T4 receipt")
-                settled = timing_status.get(operation_id)
-                _require(settled is not None and _matches_settled_cancellation(settled[0], record, attempt),
-                         "Direct no-dispatch evidence requires the original independently read T4 settlement")
-                grant_run = proof[1].get("run")
-                _require(isinstance(grant_run, dict)
-                         and (grant_run.get("plan_hash"), grant_run.get("inputs_hash")) == timing_head[:2],
-                         "Retained timing status and original grant must share their frozen plan and inputs")
-                used_cancellation_status.add(operation_id)
-                _require(raw.startswith(b"{") and raw.endswith(b"}\n") and b"\x00" not in raw
-                         and raw.count(b"\n") == 1 and b"\r" not in raw,
-                         "Typed direct grant requires its original UTF-8 wire bytes")
-                try:
-                    envelope = _json(raw.decode("utf-8"), "direct original grant receipt")
-                    compact = (json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                    _require(raw == compact, "Typed direct grant requires its original compact wire bytes")
-                except UnicodeError as exc:
-                    raise BriefError("Typed direct grant requires UTF-8") from exc
-                _require(isinstance(envelope, dict) and set(envelope) == {"type", "result"}
-                         and envelope.get("type") == "control_observed" and isinstance(envelope.get("result"), dict),
-                         "Typed direct grant envelope required")
-                grant = envelope["result"]
-                _require(proof[1] == {**grant, "dispatch_granted": False},
-                         "Independently read T4 result differs from the archived grant")
-                grant_meta = grant.get("direct_grant")
-                _require(isinstance(grant_meta, dict) and grant_meta.get("transport") == "t4_direct_control_v1"
-                         and grant_meta.get("issued_at") == receipt
-                         and type(grant_meta.get("dispatch_deadline_ms")) is int
-                         and float(receipt) * 1000 <= grant_meta["dispatch_deadline_ms"] < 10**16,
-                         "Typed direct grant time differs")
-                deadline = min(deadline, grant_meta["dispatch_deadline_ms"] / 1000)
-                used_grant_receipts.add(result["grant_command_id"])
-            else:
-                _require(raw.startswith(prefix), "Original Slack grant receipt prefix mismatch")
-                grant = _json(raw[len(prefix):], "original grant receipt")
-            _require(isinstance(grant, dict) and grant.get("request_id") == expected_request
-                     and grant.get("command_id") == result["grant_command_id"]
-                     and grant.get("dispatch_granted") is True
-                     and not grant.get("replayed") and not grant.get("grant_expired")
-                     and isinstance(grant.get("operations"), list)
-                     and any(isinstance(op, dict) and op.get("operation_id") == operation_id
-                             and op.get("input_sha256") == expected_input for op in grant["operations"])
-                     and isinstance(grant.get("run"), dict), "Not-dispatched grant receipt binding mismatch")
-            lease = grant["run"].get("lease_until")
-            _require(type(lease) in (int, float) and 0 < lease < 10**16,
-                     "Not-dispatched original grant lease required")
-            deadline = min(deadline, lease / 1000)
-        timestamp_not_before(observation.get("observed_at"), observation.get("observed_at"))
-        observed = _time(observation.get("observed_at"))
-        _require(timestamp_not_before(observation["observed_at"], metadata["started_at"], False)
-                 and timestamp_not_before(metadata["finished_at"], observation["observed_at"], False)
-                 and observed.timestamp() >= max(deadline, float(receipt)),
-                 "Not-dispatched observation must follow grant expiry")
-        # 此处只校验留存字节，不代表宿主机授权。
-        # 原始发布服务会独立将许可绑定至权威账本。
-        cancelled_observations[operation_id] = observation["observed_at"]
-        return observation["observed_at"]
+        observed, grant = _not_dispatched_observed(
+            attempt, record, request, lambda sha: read(f"stage_artifacts/{sha}.json", MAX_PACKAGE_BYTES),
+            direct_transport=direct_transport, authoritative_grants=authoritative_grants,
+            settled=timing_status.get(operation_id), timing_head=timing_head,
+        )
+        if grant is not None:
+            used_cancellation_status.add(operation_id)
+            used_grant_receipts.add(grant)
+        _require(_timestamp_not_before(observed, metadata["started_at"], False)
+                 and _timestamp_not_before(metadata["finished_at"], observed, False),
+                 "Not-dispatched observation must follow grant expiry and fall within the original audit interval")
+        cancelled_observations[operation_id] = observed
+        return observed
 
     def source_observation_order(record, prior=None):
         _require(record["retrieved_at"] is not None or community.only_undispatched_attempts(record),
@@ -756,16 +774,16 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                 continue
             observed = cancelled_observations[attempt["operation_id"]]
             if prior is not None and number >= len(prior["attempt_records"]) and not community.only_undispatched_attempts(prior):
-                _require(prior["retrieved_at"] is not None and timestamp_not_before(observed, prior["retrieved_at"]),
+                _require(prior["retrieved_at"] is not None and _timestamp_not_before(observed, prior["retrieved_at"]),
                          "Appended cancellation must follow the original retained read")
             if last_observation is not None:
-                _require(timestamp_not_before(observed, last_observation), "No-dispatch observations must preserve attempt order")
+                _require(_timestamp_not_before(observed, last_observation), "No-dispatch observations must preserve attempt order")
             last_observation = observed
             if any(a["status"] != "not_dispatched" for a in attempts[number+1:]):
-                _require(record["retrieved_at"] is not None and timestamp_not_before(record["retrieved_at"], observed),
+                _require(record["retrieved_at"] is not None and _timestamp_not_before(record["retrieved_at"], observed),
                          "Source retry retrieval must follow its no-dispatch observation")
             elif any(a["status"] != "not_dispatched" for a in attempts[:number]):
-                _require(record["retrieved_at"] is not None and timestamp_not_before(observed, record["retrieved_at"]),
+                _require(record["retrieved_at"] is not None and _timestamp_not_before(observed, record["retrieved_at"]),
                          "Trailing no-dispatch observation must follow the retained read")
 
     continuation_source_bindings = ({}, {})
@@ -898,7 +916,7 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
             old = next((item for item in previous_metadata["sources"] if item["id"] == identity), None)
             if old is not None and any(a["status"] == "not_dispatched" for a in source["attempt_records"]) and any(
                     a["status"] != "not_dispatched" for a in source["attempt_records"][len(old["attempt_records"]):]):
-                _require(timestamp_not_before(source["retrieved_at"], previous_metadata["finished_at"]),
+                _require(_timestamp_not_before(source["retrieved_at"], previous_metadata["finished_at"]),
                          "Resumed source read must follow the previous audit finish")
         if community.only_undispatched_attempts(source):
             _require(source["content_sha256"] is None, "Undispatched source cannot retain response bytes")
@@ -923,7 +941,7 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
             if any(a["status"] == "not_dispatched" for a in sources[prior["id"]]["attempt_records"]):
                 source_observation_order(prior)
                 source_observation_order(sources[prior["id"]], prior)
-                _require(all(timestamp_not_before(previous_metadata["finished_at"], cancelled_observations[a["operation_id"]], False)
+                _require(all(_timestamp_not_before(previous_metadata["finished_at"], cancelled_observations[a["operation_id"]], False)
                              for a in prior["attempt_records"] if a["status"] == "not_dispatched"),
                          "Previous audit cannot finish before its retained no-dispatch observations")
 
@@ -931,7 +949,7 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
         previous_sources = {s["id"]: s for s in previous_metadata["sources"]}
         for source in sources.values():
             retained_count = len(previous_sources.get(source["id"], {}).get("attempt_records", []))
-            _require(all(timestamp_not_before(cancelled_observations[a["operation_id"]], previous_metadata["finished_at"], False)
+            _require(all(_timestamp_not_before(cancelled_observations[a["operation_id"]], previous_metadata["finished_at"], False)
                          for a in source["attempt_records"][retained_count:] if a["status"] == "not_dispatched"),
                      "Appended cancellation must follow the previous audit finish")
 
@@ -1131,7 +1149,7 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                          and (prior["published_at"] is None or
                               _time(prior["published_at"]) <= _time(prior["retrieved_at"]))) for prior in prior_sources),
                      "Original research cannot finish before its retained sources")
-            _require(all(timestamp_not_before(original["finished_at"], cancelled_observations[a["operation_id"]], False)
+            _require(all(_timestamp_not_before(original["finished_at"], cancelled_observations[a["operation_id"]], False)
                          for prior in prior_sources for a in prior["attempt_records"] if a["status"] == "not_dispatched"),
                      "Original research cannot finish before its retained no-dispatch observations")
             _require(all(community.executed_source_status(source) == "ok" and _time(source["retrieved_at"]) > research_finished for source in resolved),
