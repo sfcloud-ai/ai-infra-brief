@@ -31,6 +31,7 @@ ai_brief_control = "integrations/slack_control"
 [tool.setuptools.package-data]
 ai_brief = [
   "resources/config.json",
+  "resources/editor-clock-v1.json",
   "resources/requirements.lock",
   "resources/prompts/*.md",
   "resources/schemas/*.json",
