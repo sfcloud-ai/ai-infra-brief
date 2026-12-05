@@ -140,7 +140,11 @@ def referenced_editor_input(document, request, previous_id, obj, need):
     for record in records.values():
         need(isinstance(record, dict) and isinstance(record.get("operation_id"), str) and UUID.fullmatch(record["operation_id"])
              and all(isinstance(record.get(k), str) and SHA.fullmatch(record[k])
-                     for k in ("input_sha256", "result_sha256", "body_sha256")), "original findings source binding differs")
+                     for k in ("input_sha256", "result_sha256"))
+             and "body_sha256" in record
+             and (isinstance(record["body_sha256"], str) and SHA.fullmatch(record["body_sha256"])
+                  or record["body_sha256"] is None and record.get("status") in ("failed", "timeout")),
+             "original findings source binding differs")
         sources.append({k: record[k] for k in ("operation_id", "input_sha256", "result_sha256", "body_sha256")})
     need(len({item["operation_id"] for item in sources}) == len(sources), "original findings repeat a source operation")
     telemetry = {"started_at", "finished_at", "stage_start", "input_read_ledger"}

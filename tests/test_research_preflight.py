@@ -237,6 +237,7 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
     def result_files(self, snapshot, digest, rows=()):
         operation = "99999999-9999-4999-8999-999999999999"
         sources = {row["operation_id"]: dict(operation_id=row["operation_id"], input_sha256=row["input_sha256"],
+                   status=row.get("status"),
                    result_sha256=row.get("result_sha256", row.get("raw_result", {}).get("sha256")),
                    body_sha256=row.get("body_sha256", row.get("artifacts", {}).get("response.body.bin", {}).get("sha256")))
                    for row in rows}

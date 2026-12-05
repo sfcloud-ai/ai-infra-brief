@@ -262,6 +262,7 @@ def _bind_frozen_cancellations(stage_input, sources, source_artifacts):
 
 def _bind_source_records(staged_input, snapshot, for_editor):
     native = {}
+    missing_bodies = {}
     for row in staged_input["sources"]:
         operation = row.get("operation_id")
         result = row.get("result_sha256")
@@ -270,6 +271,8 @@ def _bind_source_records(staged_input, snapshot, for_editor):
             continue
         _require(operation not in native, "Frozen native source inventory repeats an operation")
         native[operation] = (row["input_sha256"], result, row["body_sha256"])
+        if row["body_sha256"] is None:
+            missing_bodies[operation] = row["status"]
     if not native:
         return
     records = snapshot.get("source_records")
@@ -280,6 +283,9 @@ def _bind_source_records(staged_input, snapshot, for_editor):
         operation = item.get("operation_id") if isinstance(item, dict) else None
         _require(isinstance(operation, str) and operation in native and operation not in inventory,
                  "Research findings repeats or changes a frozen source operation")
+        _require(operation not in missing_bodies or "body_sha256" in item
+                 and item.get("status") == missing_bodies[operation] and item["status"] in ("failed", "timeout"),
+                 "Research findings must preserve the original failure when no response body was retained")
         inventory[operation] = tuple(item.get(key) for key in ("input_sha256", "result_sha256", "body_sha256"))
     _require(inventory == native, "Research findings source inventory digest differs from frozen operations")
 

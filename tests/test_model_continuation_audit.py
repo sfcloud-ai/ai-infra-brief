@@ -41,6 +41,17 @@ class ModelContinuationAuditTests(LayeredBudgetTests):
         original["research"]["outputs"]=[dict(name="findings.json",sha256="e"*64)]
         with self.assertRaisesRegex(BriefError,"digest differs"):
             referenced_editor_input(original,request,editor_id,obj,_require)
+        for status in ("timeout", "ok"):
+            failure = {**row, "body_sha256": None}
+            findings = self.js(dict(**common, source_records={"prior": dict(failure, status=status)}))
+            outputs = [dict(name="findings.json", sha256=findings)]
+            result = self.js(dict(**common, status="partial", elapsed_seconds=1, outputs=outputs))
+            candidate = {**original, "research": {**original["research"], "outputs": outputs, "result_sha256": result}}
+            if status == "timeout":
+                self.assertEqual(referenced_editor_input(candidate, request, editor_id, obj, _require)["sources"], [failure])
+            else:
+                with self.assertRaisesRegex(BriefError, "source binding differs"):
+                    referenced_editor_input(candidate, request, editor_id, obj, _require)
     def js(self, value):
         return self.artifact(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
