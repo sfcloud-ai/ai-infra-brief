@@ -23,7 +23,10 @@ const bundle = await decodeBundle(await readFile(process.argv[1]), {forPublicati
 requireReportEventKeyIntake(bundle.report);
 const sha = bundle.data.expected_base_sha;
 const git = process.env.REPORT_GIT_BIN || "git";
-const list = execFileSync(git, ["ls-tree","-r","-l","-z",sha,"--","reports/"]);
+if (execFileSync(git, ["cat-file","-t",sha], {encoding: "utf8"}).trim() !== "commit") {
+  throw Error("Reports base must name a commit");
+}
+const list = execFileSync(git, ["ls-tree","-r","-l","-z",sha,"--","reports/"], {maxBuffer: 64 * 1024 * 1024});
 const entries = list.toString("utf8").split("\0").filter(Boolean).map(line => {
   const [meta, path] = line.split("\t");
   const [mode, type, sha, length] = meta.split(/\s+/);
