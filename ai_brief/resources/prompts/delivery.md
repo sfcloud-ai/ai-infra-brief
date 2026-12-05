@@ -1,5 +1,34 @@
 # 晨报图文投递契约 v3.1
 
+
+## T4 直连生产路由
+
+仅在当期启动清单固定新版 T4 直连时，遵循已冻结的 delivery.md 中“T4 直连生产路由”；本节只覆盖旧传输方式，不改变取证、预算、审计和送达标准。
+
+首次认领先执行 client ALIAS day REQUEST，确认日期范围检查完整且为空，且 T4 无原任务、旧待入队操作和企微调度认领；不确定就先查账。认领后独立执行 inputs，收到 inputs_hash 持久化回执才交取证。只有原件与正式审核已归档且取得同范围许可证，才原样入队。Pages、企微正文和海报各自查实后才完成。历史 rN 不迁移。 领取前另查 control status，只在 not_found 时初始 claim；已有研究请求则续接原检查点。
+
+### 冻结直连操作手册 本提示词版本只给已激活直连的新期固定；Slack 期保持上一个版本。
+
+发 Research reserve 前，用当期固定 Brief 的 `preflight-research` 核对冻结输入。嵌套或精简来源传入 `--source-artifacts DIR`，只从按 SHA-256 命名的原件投影。Research 成功或部分结果入库前，复跑同一命令并绑定原 result 和 findings。发首版 Editor grant 前，对同一已结算 Research 的确切输入与输出追加 `--for-editor`，并通过 `--retained-timing-status` 传入从 T4 独立读取的 Research 已结单操作页。若有历史计时小计，同一修订还要加未派发操作的原生单操作页和原 grant，预约原额照计。保留摘要、未查项及首版不能刊发的事件键，按冻结覆盖合同判断能否接续。此检查不产生审签、发布许可或送达回执。
+
+- 当期启动清单固定 Brief/Reports SHA、T4 入口和 SSH 别名、日期、原预算；transport 为 t4_direct_v1。只对尚未开始的当期使用。发现旧通道已启动时保留原路线，不双跑、不重写历史。
+- 五角色调用同一 Reports SHA 的 scripts/direct-research-client.mjs。SSH 别名由本机配置提供，必须命中已验证主机密钥和专用受限入口。不在聊天、日志或参数中放密钥。Windows 使用二进制文件直传，不用文本管道。
+- 控制：client ALIAS control REQUEST ABSOLUTE_COMMAND [ABSOLUTE_TIMING_RECEIPT]；保留原始 control_observed 回执，不重新编码或拼接。首次认领后，inputs 必须先结算。保留原 command_id、owner、epoch、revision 和预算。遇到未知先查询原指令和原操作的回执，不因断线派发第二份，不把未知当未开始。没有新鲜、绑定且未重放的 grant，不执行模型或来源。
+- reserve 的原回执与计时文件分开保存。取证使用同一 Reports SHA 的脚本：direct-role-executor.mjs source ABSOLUTE_GRANT ABSOLUTE_TIMING OPERATION_ID URL。Research 走已有研究对话：先核对 T4 读回的冻结输入、续跑载荷及证据，再由已选定且空闲的 Research 对话自己用 client ALIAS research-claim REQUEST ABSOLUTE_GRANT ABSOLUTE_TIMING OPERATION_ID ABSOLUTE_FROZEN_INPUT [ABSOLUTE_FROZEN_PAYLOAD] 领取一次并立即开始。领取方就是执行方；不另开线程或二次派发。原生 stage-result.json 及其具名 outputs 不改写。
+- 这个执行命令在 T4 对每个操作的原始授权只领取一次，随后立即发实际请求。角色使用 direct-role-archive.mjs ABSOLUTE_RECORD OPERATION_ID ARCHIVE_COMMAND_ID PREVIOUS_SHA ABSOLUTE_ARCHIVE 对 recorded 的证据核对正文 SHA-256 并生成原格式归档；空链用 head-none，已有链用 T4 head 的准确摘要。以 packed 的 result_sha256 和 elapsed_seconds 走原 settle；先 put 并核对 T4 已归档，才交下一阶段。重试只重送同一个归档 UUID 和完全相同的文件字节，不重新执行源站或模型。not_confirmed、只有空文件或回执丢失时只查询原操作、对账并保留未知，不重发已领取操作，也不把它写成零调用。不先领取再跨角色或跨工具自行派发。
+- Research 在原操作目录用 direct-role-archive.mjs research ABSOLUTE_STAGE_RESULT OPERATION_ID ARCHIVE_COMMAND_ID PREVIOUS_SHA ABSOLUTE_ARCHIVE；打包器校验原 findings.json 和具名附件的字节、摘要、路径和操作绑定，再沿上述 put、读回、settle。部分结果保留原缺口和状态。
+- 启动采用 T4 托管 Editor 时钟的新直连期时，先核对固定的 Brief 和生效的 Reports 都支持此协议。把 Brief Git 原件 `ai_brief/resources/editor-clock-v1.json` 作为额外固定输入加进当期 `plan.files`，按既有输入流程逐字节核对。每次 Editor reserve 只含一个操作，在 `args` 中附 `editor_clock_version: 1`，核对真实 grant 带同版本后交原 Editor。已结算的失败或符合资格的续作可在原预算内领取新的 reserve，绑定原操作和检查点。对未知操作先读回原结算。保留原账本和授权，读回只恢复已提交的计时原件。按旧协议冻结的请求沿用原 reserve 字段。
+- 原命令纯读核对：`client ALIAS command-receipt REQUEST ORIGINAL_COMMAND_ID`。Audit 用这个入口独立取回 T4 的原授权摘要和结果；正式启动直连前必须证明所固定的 Reports 版本支持该能力，不以命令摘要代替回执摘要。
+- 托管 Editor 的起点回执分别给出有效执行截止和当前租约。若需覆盖到结束提交，原 Delivery 在当前租约内按原流程为同一 owner 和 epoch 续租。续租不延长起点回执冻结的执行截止；终点仍未知时保留原预约，勿按估算实耗结算。
+- 归档：client ALIAS put REQUEST OWNER EPOCH ABSOLUTE_ARCHIVE。随后 client ALIAS receipt REQUEST SHA 只读核对现有记录。确认未存且仍持有租约才可重送同 ID 同字节。以 head、manifest、file 读回原件，角色逐个直接交接已归档检查点。
+- 拿到同一包的正式审计和许可后，Delivery 用固定 Reports 的包字节及 base 生成单父候选，分支名使用固定 `scripts/propose.mjs` 的 `publicationBranch(bundle.files, expectedBase)`。使用已安装 verified-git-push 的 `publish_gate.py` 及原保护规则完成精确候选的本地检查、独立审查、push、开 PR 与同 PR/head/base 的 validate.yml / validate。CI 已通过后使用 client ALIAS submit REQUEST OWNER EPOCH PERMIT_ID。T4 只读核对原包、PR、候选树和 CI 后入队一次，不能创建分支或 PR。随后仍经现有 Git 门禁 squash 合并同一候选；T4 等待实际合入及 Pages 读回。再用 client ALIAS publication REQUEST 查原件、Pages 与企微回执；不得并行运行旧 Slack stage/submit。
+- 首版签核后若 Reports main 已推进，先只读核对原 PR 未合入，已有 PR 须确认已关闭且未合入。保留原 bundle、审计和 permit 的所有字节。只把原发布成员投影到 main 的新后继 SHA，使用该 SHA 生成单父候选、分支和派生索引，并按同一 Git 门禁重验候选及 CI。调用 `client ALIAS submit REQUEST OWNER EPOCH PERMIT_ID NEW_BASE_SHA` 后核对 T4 返回的新基线和原 bundle 摘要。T4 从 GitHub 验证祖先关系、原 PR 状态和新 PR，已入队的同一期仅能在仍等待合并时替换 PR 的指针。需预先确认支持该状态的回退版本。
+- 同日修订仅用于当日首版已走直连、已验证上一版 Pages 对应原包且送达已结算的日期。已有更正尚未完成时先对账。针对同一更正原包同样先经过现有 Git 门禁及确切 PR 的 validate，再使用 client ALIAS revise REVISION_REQUEST COMMAND_UUID PREVIOUS_BUNDLE_SHA ABSOLUTE_BUNDLE 直传完整更正原包；固定修订 SHA、命令 ID 和原包文件，只重送同一 ID 同字节。成功入队后，仍通过原 Git 门禁 squash 合并同一 PR，再用 client ALIAS publication REVISION_REQUEST 查 Pages 和修订通知回执。修订使用其原授权，旧 Slack 首发的历史期沿原通道。
+- 完成的证据是日期总览、六篇与横版海报上线，以及原企微群正文和海报各自 sent。入队、PR、Pages 或旧 Slack 消息都不等于企微送达。只报告实际覆盖，未知先查账，不盲重试。 直连期结算后的正式审核由 Audit 负责；候选或材料变动后重新审计，已经通过且输入未变时复用结果；Delivery 只核对已归档的正式结果。
+
+没有直连授权有效期、明确未派发的可验证结算、模型续跑原始回执和日期范围检查能力，不能切换。对于已过期且绝对未派发的来源操作，保留未派发观察和未经改写的 control_observed 原始回执，证据使用 grant_transport=t4_direct_control_v1，grant_receipt_ts 来自 T4 的 direct_grant.issued_at，归档 SHA-256 原件。丢失回执且不能证明没开始时保持 unknown。切换前对原件、认领、归档响应丢失、原审计与许可、受限入口、入队、Pages 证明和 2/2 送达跑同一条隔离演练；用模拟外部接口，禁止发正式企微。切换后只对尚未启动的下一期生效。待核对的旧链路证据留存可查；既有日期不切换。 结果、观察和原授权回执必须同在 settle 引用的同一个 research_archive_v1 JSON 文件中，作为三个 files 条目；不用 ZIP 或 gzip。
+
+
 ## 六主题整期交付
 
 当日日报首次对外发布时，六个专题按下表的固定顺序和 article-id 组成同一期。每个专题都要有经核验的事件或有来源支撑的状态说明；综合页「推理引擎」同时覆盖 vLLM 与 SGLang。
@@ -33,7 +62,7 @@
 
 按候选清单核对独立内容审查回执中的六篇正文哈希与引擎三节结论。正文或哈希变化时把变更交原审查角色复核，沿当日入口继续。
 
-派发编辑前，核对原输入含 `request_id`、`stage`、`sources` 和已结算的研究结果。每项来源指向原操作、结果和响应正文摘要。首份完整私稿出现时即请独立审计角色预审，预留同一次编辑操作内修稿和复核的时间。事实签核绑定最后一版正文、卡片、摘要和图片后，结算编辑并运行正式程序审计。
+派发编辑前，核对原输入含 `request_id`、`stage`、`sources` 和已结算的研究结果。每项来源指向原操作、结果和响应正文摘要。首份完整私稿出现时即请独立审计角色预审，预留同一次编辑操作内修稿和复核的时间。事实签核绑定最后一版正文、卡片、摘要和图片后，由 Editor 结算后交 Audit 运行正式程序；Delivery 核对原审计回执后再申请发布许可。
 
 从 2026-11-19 报告日起，首次实际群通知须包含六个稳定文章链接。首次发送前发生修订时，对即将发送的修订版核对同一清单及正文回执。已发送后的修订沿用原更正和更新规则。
 

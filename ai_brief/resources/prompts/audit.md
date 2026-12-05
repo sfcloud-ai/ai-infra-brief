@@ -1,6 +1,19 @@
 # 真实晨报私有审计包 v1.4
 
-编辑首次交来完整私稿时即可逐篇预审事实。对照原始来源核对每条技术断言的适用版本、条件、执行时机及例外，并核对文章卡片、摘要、图中文字和替代文本。把异议连同具体文件、原文位置和适用边界立即交还仍在工作的编辑。复核变更后的文件，为事实通过的整套文件记录摘要值。交付角色随后按已结算的编辑结果运行正式审计。
+
+## T4 直连生产路由
+
+Delivery-Transport: t4_direct_v1
+
+Direct audit: read the expected audit.md SHA-256 from the original pinned launch inputs, outside the evidence directory, and pass it as --expected-audit-prompt-sha256 on every run. Direct cancellation audit: query T4 command-receipt once per distinct grant_command_id referenced by a not_dispatched source attempt, and never for successful-only grants. Pass those untouched control_observed responses through --grant-receipt outside the evidence directory. Match its original_grant_receipt_sha256 with the archived evidence. Independently read the settled T4 operation for each direct cancellation at the same native revision and pass each single-operation page via --retained-timing-status. Require the original result digest and the full retained reservation. When the original Research snapshot contains a measured subtotal, also read the settled Research operation at that same native revision and supply its single-operation page via --retained-timing-status. Do not create a replacement receipt or include private records in the public bundle.
+
+仅在当期启动清单固定新版 T4 直连时，遵循已冻结的 delivery.md 中“T4 直连生产路由”；本节只覆盖旧传输方式，不改变取证、预算、审计和送达标准。
+
+区分两次审核：Editor 操作仍开放时独立核对完整草稿，并签核匹配最终材料的哈希；Editor 结算后，使用原账本、正式规则和同一候选做正式审核。审计证据与候选原包绑定后直传 T4，交原 Delivery；不发企微。 直连期结算后的正式审核由 Audit 负责；候选或材料变动后重新审计，已经通过且输入未变时复用结果；Delivery 只核对已归档的正式结果。
+
+首发直连的正式审计从已结算 Editor 的归档读回 stage-result.json、ai-brief-bundle.json、editor-review-request.json 和 checks/independent-fact-review.json。照原字节各存到私有审计包的 `stage_artifacts/<sha256>.json`。用同一 bundle 的 report.json 作 draft，审计摘要的 editor_publication 须由固定验证器输出，并由原 Delivery 核对操作、签核及包的摘要。禁止重新序列化原文件、替换页面或海报、手填审计摘要。
+
+编辑首次交来完整私稿时即可逐篇预审事实。对照原始来源核对每条技术断言的适用版本、条件、执行时机及例外，并核对文章卡片、摘要、图中文字和替代文本。把异议连同具体文件、原文位置和适用边界立即交还仍在工作的编辑。复核变更后的文件，为事实通过的整套文件记录摘要值。Audit 随后按已结算的编辑结果运行正式审计，Delivery 只核对审计回执。
 
 ## 当前跨仓发现合同（下一新期）
 
@@ -129,7 +142,11 @@ v1.0、v1.1 保持原覆盖门槛。只有任务明确采用“发布已核实�
 
 在已安装同一版本项目及锁定依赖的 Linux 环境运行：
 
-`ai-brief audit-research /absolute/private/task-directory`
+`ai-brief audit-research /absolute/private/task-directory --expected-audit-prompt-sha256 <frozen-launch-audit-sha256>`
+
+从独立冻结的启动输入取 SHA。若有直连的未执行授权，逐条追加 `--grant-receipt /absolute/private/receipt.json`，逐笔读取同一修订的原生结算状态，单操作页用 `--retained-timing-status` 传入。核对原结果摘要和完整保留的预约秒数。有历史计时小计时，追加同一修订的 Research 已结算单操作页到 `--retained-timing-status`。两类回执都保存在包外。
+
+验证没有独立摘要的旧 Slack 留档时，仍可运行 `ai-brief audit-research /absolute/private/task-directory`。冻结策略为直连的档案必须明确传入独立冻结的审计摘要。
 
 该命令只读文件、不联网、不发消息、不写投递账本。返回摘要不包含证据正文或模型信息：
 

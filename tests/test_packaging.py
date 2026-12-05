@@ -167,27 +167,27 @@ class PackagingTests(unittest.TestCase):
         fixture = ResearchAuditTests()
         fixture.setUp()
         try:
-            output = self.checked([str(self.venv / "bin/ai-brief"), "audit-research", str(fixture.root)], self.outside)
+            output = self.checked([str(self.venv / "bin/ai-brief"), "audit-research", "--historical-unpinned", str(fixture.root)], self.outside)
             result = json.loads(output)
             self.assertEqual(result["readiness"], "ready")
             self.assertFalse(result["delivery_allowed"])
             fixture.audit["schema_version"] = "1.1"
             fixture.missing_timing(fixture.audit["sources"][0])
             fixture.save()
-            recovered = json.loads(self.checked([str(self.venv / "bin/ai-brief"), "audit-research", str(fixture.root)], self.outside))
+            recovered = json.loads(self.checked([str(self.venv / "bin/ai-brief"), "audit-research", "--historical-unpinned", str(fixture.root)], self.outside))
             self.assertEqual(recovered["readiness"], "ready")
             self.assertTrue(recovered["budget_unknown"])
             self.assertEqual(recovered["warnings"], [{"code": "timing_unavailable", "path": "sources[0].elapsed_seconds"}])
             fixture.partial_coverage()
             fixture.save()
-            partial = json.loads(self.checked([str(self.venv / "bin/ai-brief"), "audit-research", str(fixture.root)], self.outside))
+            partial = json.loads(self.checked([str(self.venv / "bin/ai-brief"), "audit-research", "--historical-unpinned", str(fixture.root)], self.outside))
             self.assertEqual(partial["readiness"], "partial")
             self.assertEqual(partial["coverage_incomplete"], ["vllm"])
             self.assertTrue(partial["budget_unknown"])
             self.assertFalse(partial["delivery_allowed"])
             fixture.candidate["source_type"] = "secondary"
             fixture.save()
-            invalid = subprocess.run([str(self.venv / "bin/ai-brief"), "audit-research", str(fixture.root)],
+            invalid = subprocess.run([str(self.venv / "bin/ai-brief"), "audit-research", "--historical-unpinned", str(fixture.root)],
                                      cwd=self.outside, env=self.environment, text=True, capture_output=True, timeout=30)
             self.assertEqual(invalid.returncode, 2)
             self.assertIn("primary source evidence", invalid.stderr)

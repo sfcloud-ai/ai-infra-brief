@@ -5,7 +5,7 @@ import unittest
 from copy import deepcopy
 
 from ai_brief.contracts import RESOURCE_ROOT
-from ai_brief.research_audit import PAGE_CHECKS, _settled_research
+from ai_brief.research_audit import PAGE_CHECKS, _settled_research, validate_audit
 from ai_brief.storage import BriefError
 from ai_brief.source_identity import source_identity
 from tests import test_community_discovery as community
@@ -45,7 +45,19 @@ class CompleteEditionTests(unittest.TestCase):
         self.addCleanup(case.doCleanups)
         prompt = (RESOURCE_ROOT / "prompts/audit.md").read_bytes()
         (case.root / "prompts/audit.md").write_bytes(prompt)
-        case.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(prompt).hexdigest()
+        prompt_sha = hashlib.sha256(prompt).hexdigest()
+        case.audit["inputs"]["prompt_hashes"]["audit.md"] = prompt_sha
+        save = case.save
+
+        def save_pinned():
+            original_audit.bind_synthetic_editor(case)
+            save()
+
+        case.save = save_pinned
+        def check_pinned(*, expected=prompt_sha):
+            case.save()
+            return validate_audit(case.root, expected_audit_prompt_sha256=expected)
+        case.check = check_pinned
         case.draft.update(schema_version="1.0", title="合成晨报", subtitle="合成副标题", images=[], poster="assets/overview.png")
         case.draft["articles"] = [dict(id=page, title=page) for page in PAGE_CHECKS]
         case.draft["entries"][0]["article_id"] = "model-serving-gpu"
@@ -57,6 +69,22 @@ class CompleteEditionTests(unittest.TestCase):
             case.audit["status_entries"].append(dict(event_key=key, source_ids=[ref], reason="已核对合成来源"))
             case.draft["entries"].append(dict(event_key=key, article_id=page, source_urls=[uri]))
         return case
+
+    def test_audit_keeps_dotted_event_identity_and_separate_slug(self):
+        # 用合成整期样本核对 SuGA 的原事件键和独立文章路径。
+        case = self.discovery_edition()
+        case.audit["checks"]["model_serving"]["source_ids"].append("source")
+        key = "arxiv-2612.06289v1-suga"
+        slug = "edition-arxiv-2612-06289v1-suga"
+        case.candidate["event_key"] = case.audit["decisions"][0]["event_key"] = key
+        case.draft["entries"][0].update(id=slug, event_key=key)
+        self.settle_checks(case)
+        with self.assertRaisesRegex(BriefError, "intake does not support new dotted event keys"):
+            case.check()
+        case.candidate["event_key"] = case.audit["decisions"][0]["event_key"] = slug
+        case.draft["entries"][0]["event_key"] = slug
+        with self.assertRaisesRegex(BriefError, "Settled research candidates differ"):
+            case.check()
 
     def test_corrected_excerpt_requires_the_settled_response(self):
         case = self.discovery_edition()
@@ -142,12 +170,12 @@ class CompleteEditionTests(unittest.TestCase):
         result["outputs"] = [{"name": "findings.json", "sha256": case.artifact(original_audit.encoded(findings))}]
         case.bind_retained_output(output, result, call)
         read = lambda name, limit: (case.root / name).read_bytes()
-        self.assertEqual(_settled_research(call, read), (findings, output))
+        self.assertEqual(_settled_research(call, read), (findings, output, result["output_sha256"]))
         case.reject("Completing a settled coverage gap requires verified coverage resolution")
         del result["outputs"]
         output["findings"] = findings
         case.bind_retained_output(output, result, call)
-        self.assertEqual(_settled_research(call, read), (findings, output))
+        self.assertEqual(_settled_research(call, read), (findings, output, result["output_sha256"]))
         case.reject("Completing a settled coverage gap requires verified coverage resolution")
 
     def test_full_edition_capacity_preserves_original_reads_and_individual_limits(self):
@@ -174,10 +202,12 @@ class CompleteEditionTests(unittest.TestCase):
         pinned_policy = current.replace(b"streamed_whole_edition_v1", b"whole_edition_32mb_v1")
         prompt.write_bytes(pinned_policy)
         case.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(pinned_policy).hexdigest()
-        case.reject("pinned verifier or an explicit same-run migration")
+        with self.assertRaisesRegex(BriefError, "pinned verifier or an explicit same-run migration"):
+            case.check(expected=hashlib.sha256(pinned_policy).hexdigest())
         prompt.write_bytes(historical)
         case.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(historical).hexdigest()
-        case.reject("Audit package exceeds size limit")
+        with self.assertRaisesRegex(BriefError, "Audit package exceeds size limit"):
+            case.check(expected=hashlib.sha256(historical).hexdigest())
         prompt.write_bytes(current)
         case.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(current).hexdigest()
         self.assertEqual(case.check()["readiness"], "ready")
@@ -193,14 +223,16 @@ class CompleteEditionTests(unittest.TestCase):
         receipt = case.root / "private-receipt.json"
         receipt.write_bytes(b"{}")
         with self.assertRaisesRegex(BriefError, "requires the original"):
-            validate_audit(case.root, edition_migration=receipt)
+            validate_audit(case.root, edition_migration=receipt,
+                           expected_audit_prompt_sha256=case.audit["inputs"]["prompt_hashes"]["audit.md"])
         prompt = case.root / "prompts" / "audit.md"
         data = prompt.read_bytes().replace(b"streamed_whole_edition_v1", b"whole_edition_32mb_v1")
         prompt.write_bytes(data)
         case.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(data).hexdigest()
         case.save()
         with self.assertRaisesRegex(BriefError, "Invalid same-run"):
-            validate_audit(case.root, edition_migration=receipt)
+            validate_audit(case.root, edition_migration=receipt,
+                           expected_audit_prompt_sha256=case.audit["inputs"]["prompt_hashes"]["audit.md"])
 
     def reserve_pdf(self, case):
         reserve = deepcopy(next(s for s in case.audit["sources"] if s["id"] == "source"))
@@ -237,11 +269,13 @@ class CompleteEditionTests(unittest.TestCase):
         case.save()
         migration = EditionMigration("1"*64, "2"*64, dict(ticket))
         with patch("ai_brief.research_audit.read_migration", return_value=migration):
-            self.assertEqual(validate_audit(case.root, edition_migration="receipt")["readiness"], "ready")
+            self.assertEqual(validate_audit(case.root, edition_migration="receipt",
+                                            expected_audit_prompt_sha256=hashlib.sha256(data).hexdigest())["readiness"], "ready")
             reserve["archive_followup"] = dict(ticket, bytes=ticket["bytes"]+1)
             case.save()
             with self.assertRaisesRegex(BriefError, "original reserve PDF"):
-                validate_audit(case.root, edition_migration="receipt")
+                validate_audit(case.root, edition_migration="receipt",
+                                            expected_audit_prompt_sha256=hashlib.sha256(data).hexdigest())
 
     def test_uncited_pdf_followup_preserves_actual_get_and_cannot_supply_evidence(self):
         case = self.discovery_edition()
@@ -344,7 +378,9 @@ class CompleteEditionTests(unittest.TestCase):
         raw = (RESOURCE_ROOT / "prompts/audit.md").read_bytes()
         (original.root / "prompts/audit.md").write_bytes(raw)
         original.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(raw).hexdigest()
-        self.assertIn("complete_edition_required", original.check()["blockers"])
+        original.save()
+        checked = validate_audit(original.root, expected_audit_prompt_sha256=hashlib.sha256(raw).hexdigest())
+        self.assertIn("complete_edition_required", checked["blockers"])
 
     def test_missing_draft_with_all_checks_complete_is_blocked(self):
         layered.LayeredBudgetTests.setUp(self)

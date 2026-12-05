@@ -13,8 +13,7 @@ from .storage import BriefError, read_json
 RESOURCE_ROOT = Path(str(files("ai_brief").joinpath("resources")))
 
 
-def validate(name, data, project=RESOURCE_ROOT):
-    schema = read_json(Path(project) / "schemas" / f"{name}.schema.json")
+def validate_schema(name, data, schema, *, expose_values=True):
     # 内置 schema 必须自包含，防止校验过程触发远程引用读取。
     def reject_refs(node):
         if isinstance(node, dict):
@@ -30,7 +29,28 @@ def validate(name, data, project=RESOURCE_ROOT):
     errors = sorted(Draft202012Validator(schema, format_checker=FormatChecker()).iter_errors(data), key=lambda e: str(list(e.path)))
     if errors:
         error = errors[0]
+        if not expose_values:
+            details = error.validator
+            if error.validator == "required" and isinstance(error.instance, dict):
+                details += " missing " + ", ".join(key for key in error.validator_value if key not in error.instance)
+            # 私有校验的错误只显示规则路径，避免回显用户输入中的对象键。
+            schema_path = "/".join(map(str, error.absolute_schema_path))
+            raise BriefError(f"{name} schema: {schema_path}: {details}")
         raise BriefError(f"{name} schema: {list(error.path)}: {error.message}")
+
+
+def validate(name, data, project=RESOURCE_ROOT, *, expose_values=True):
+    schema = read_json(Path(project) / "schemas" / f"{name}.schema.json")
+    validate_schema(name, data, schema, expose_values=expose_values)
+    try:
+        _validate_content(data)
+    except BriefError:
+        if expose_values:
+            raise
+        raise BriefError(f"{name} contains invalid values") from None
+
+
+def _validate_content(data):
     for field in ("as_of", "created_at", "updated_at"):
         if field in data:
             parse_time(data[field])

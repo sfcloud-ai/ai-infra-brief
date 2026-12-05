@@ -1,4 +1,5 @@
 """合成的未发起请求证据；不操作生产环境或网络。"""
+from base64 import b64encode
 import hashlib
 import json
 from datetime import datetime
@@ -9,6 +10,10 @@ from tests import test_page_successor as successor_tests
 from uuid import uuid4
 from ai_brief.source_identity import source_identity
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from ai_brief.research_audit import validate_audit
+from ai_brief.storage import BriefError
 from tests import test_layered_budget as layered
 
 
@@ -251,6 +256,78 @@ class NotDispatchedAuditTests(unittest.TestCase):
         result["grant_receipt_sha256"]=self.artifact(raw)
         attempt["not_dispatched_evidence_sha256"]=self.artifact(json.dumps(result).encode())
         return result["grant_receipt_sha256"]
+
+    def test_direct_grant_requires_independent_original_t4_result(self):
+        source = self.cancellation()
+        attempt = source["attempt_records"][0]
+        result = json.loads((self.root/"stage_artifacts"/(attempt["not_dispatched_evidence_sha256"]+".json")).read_bytes())
+        plan = json.dumps(dict(request_id=result["request_id"],
+                              prompt_commit_sha=self.audit["inputs"]["prompt_commit"],
+                              reports_commit_sha=self.audit["inputs"]["history_commit"])).encode()
+        binding = dict(plan_hash=hashlib.sha256(plan).hexdigest(), inputs_hash="a"*64)
+        grant = dict(request_id=result["request_id"], command_id=result["grant_command_id"],
+                     command_sha256="c"*64, dispatch_granted=True,
+                     operations=[dict(operation_id=result["operation_id"], input_sha256=result["input_sha256"])],
+                     run=dict(**binding, lease_until=int(datetime.fromisoformat("2026-11-06T07:20:30+08:00").timestamp()*1000)),
+                     direct_grant=dict(transport="t4_direct_control_v1", issued_at=result["grant_receipt_ts"],
+                                       dispatch_deadline_ms=int(float(result["grant_receipt_ts"])*1000)+20_000))
+        wire = (json.dumps(dict(type="control_observed", result=grant), separators=(",", ":"))+"\n").encode()
+        result.update(grant_transport="t4_direct_control_v1", grant_receipt_sha256=self.artifact(wire))
+        attempt["not_dispatched_evidence_sha256"] = self.artifact(json.dumps(result).encode())
+        prompt = self.root/"prompts/audit.md"
+        frozen = prompt.read_bytes()+b"\nDelivery-Transport: t4_direct_v1\n"
+        prompt.write_bytes(frozen)
+        self.audit["inputs"]["prompt_hashes"]["audit.md"] = hashlib.sha256(frozen).hexdigest()
+        from tests.test_research_audit import bind_synthetic_editor
+        bind_synthetic_editor(self)
+        self.save()
+        frozen_sha = hashlib.sha256(frozen).hexdigest()
+        with self.assertRaisesRegex(BriefError, "frozen audit prompt fingerprint"):
+            validate_audit(self.root)
+        with self.assertRaisesRegex(BriefError, "independently read"):
+            validate_audit(self.root, expected_audit_prompt_sha256=frozen_sha)
+        with self.assertRaisesRegex(BriefError, "differs from the independent"):
+            validate_audit(self.root, expected_audit_prompt_sha256="0"*64)
+        proof = dict(request_id=grant["request_id"], status="observed", original_command_id=grant["command_id"],
+                     original_hash=grant["command_sha256"], original_grant_receipt_sha256=hashlib.sha256(wire).hexdigest(),
+                     original_result={**grant, "dispatch_granted":False})
+        with TemporaryDirectory() as directory:
+            receipt = Path(directory)/"readback.json"
+            status = Path(directory)/"status.json"
+            operation = dict(operation_id=result["operation_id"], request_id=result["request_id"],
+                             kind="source", phase="acknowledged", input_hash=result["input_sha256"],
+                             elapsed_seconds=None, reserved_seconds=result["reserved_seconds"],
+                             result_archive="e"*64, result_file=attempt["not_dispatched_evidence_sha256"])
+            def validate(proof, settled=operation):
+                receipt.write_text(json.dumps(dict(type="control_observed", result=proof)), encoding="utf-8")
+                if settled is not None:
+                    status.write_text(json.dumps(dict(type="control_observed", result=dict(
+                        status="observed", command_transport="t4_direct_control_v1", request_id=result["request_id"],
+                        run=dict(**binding, request_id=result["request_id"], owner_id=str(uuid4()), epoch=1, revision=10),
+                        plan_base64=b64encode(plan).decode(), operations=[settled]))), encoding="utf-8")
+                return validate_audit(self.root, grant_receipts=(receipt,), expected_audit_prompt_sha256=frozen_sha,
+                                      retained_timing_status=() if settled is None else (status,))
+            with self.assertRaisesRegex(BriefError, "independently read T4 settlement"):
+                validate(proof, None)
+            with self.assertRaisesRegex(BriefError, "distinct settled operation"):
+                validate(proof, {**operation, "phase": "intent"})
+            with self.assertRaisesRegex(BriefError, "independently read T4 settlement"):
+                validate(proof, {**operation, "result_file": "f"*64})
+            with self.assertRaisesRegex(BriefError, "independently read T4 settlement"):
+                validate(proof, {**operation, "reserved_seconds": 0})
+            self.assertEqual(validate(proof)["readiness"], "ready")
+            with self.assertRaisesRegex(BriefError, "original command binding"):
+                validate({**proof, "original_result":None})
+            with self.assertRaisesRegex(BriefError, "result differs"):
+                validate({**proof, "original_result":{**proof["original_result"], "operations":[]}})
+
+    def test_direct_instructions_in_a_manual_do_not_change_legacy_transport(self):
+        self.cancellation()
+        prompt = self.root/"prompts/delivery.md"
+        frozen = prompt.read_bytes()+b"\nUse transport t4_direct_v1 only if the frozen edition selected it.\n"
+        prompt.write_bytes(frozen)
+        self.audit["inputs"]["prompt_hashes"]["delivery.md"] = hashlib.sha256(frozen).hexdigest()
+        self.assertEqual(self.check()["readiness"], "ready")
 
     def test_original_grant_allows_earlier_lease_expiry_without_refund(self):
         source=self.cancellation(observation_mutate={"observed_at":"2026-11-06T07:20:45+08:00"})

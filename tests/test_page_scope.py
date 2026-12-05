@@ -137,7 +137,7 @@ class PageScopeTests(unittest.TestCase):
                     from ai_brief.storage import BriefError
                     path.write_text(json.dumps(value, ensure_ascii=True))
                     with self.assertRaisesRegex(BriefError, "forbidden"):
-                        validate_audit(self.root)
+                        validate_audit(self.root, historical_unpinned=True)
                 else:
                     self.reject("Pending page reason")
 

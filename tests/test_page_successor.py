@@ -33,7 +33,7 @@ class PageSuccessorTests(unittest.TestCase):
         self.save()
         output = StringIO()
         with redirect_stderr(output):
-            self.assertEqual(main(["audit-research", str(self.root)]), 2)
+            self.assertEqual(main(["audit-research", "--historical-unpinned", str(self.root)]), 2)
         self.assertIn("Invalid previous research-audit metadata schema", output.getvalue())
         self.assertNotIn("PRIVATE_SENTINEL", output.getvalue())
 
@@ -43,7 +43,7 @@ class PageSuccessorTests(unittest.TestCase):
 
     def promote(self, page):
         self.save()
-        summary = validate_audit(self.root)
+        summary = validate_audit(self.root, historical_unpinned=True)
         old_report, old_metadata = deepcopy(self.draft), deepcopy(self.audit)
         prior = self.root / "previous"
         prior.mkdir(exist_ok=True)
@@ -126,7 +126,7 @@ class PageSuccessorTests(unittest.TestCase):
                 self.save()
                 output = StringIO()
                 with redirect_stderr(output):
-                    self.assertEqual(main(["audit-research", str(self.root)]), 2)
+                    self.assertEqual(main(["audit-research", "--historical-unpinned", str(self.root)]), 2)
                 self.assertIn("Invalid correction chain evidence", output.getvalue())
                 self.assertNotIn("PRIVATE_SENTINEL", output.getvalue())
                 self.assertNotIn("Traceback", output.getvalue())

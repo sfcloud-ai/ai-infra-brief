@@ -1,7 +1,6 @@
 """轻量本地持久化层：原子文件写入，以及状态目录级的跨进程锁。"""
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -60,6 +59,9 @@ def sync_directory(path):
 
 @contextlib.contextmanager
 def lock(root):
+    # 只读预检可以在 Windows 运行，写入状态时才需要 flock。
+    import fcntl
+
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".pipeline.lock").open("a") as handle:
