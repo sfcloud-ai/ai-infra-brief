@@ -191,7 +191,7 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             rows.append(dict(bound, result_sha256=self.artifact(raw)))
         return rows
 
-    def verify(self, snapshot, for_editor=False, *, with_receipt=True, exact_inventory=True):
+    def verify(self, snapshot, for_editor=False, *, with_receipt=True, exact_inventory=True, legacy_result=False):
         if not for_editor:
             frozen, digest = self.write("frozen.json", {"request_id": REQUEST, "stage": "research", "sources": self.source_rows})
             findings, result = self.result_files(snapshot, digest)
@@ -203,7 +203,9 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
         frozen, digest = self.write("frozen.json", dict(request_id=REQUEST, stage="research", sources=rows,
                                     plan_sha256=ledger["plan_hash"], inputs_sha256=ledger["inputs_hash"]))
         findings, result = self.result_files(snapshot, digest, rows if exact_inventory else ())
-        native = json.loads(result.read_bytes()) | dict(grant_transport="t4_direct_control_v1", reserved_seconds=60)
+        native = json.loads(result.read_bytes())
+        if not legacy_result:
+            native.update(grant_transport="t4_direct_control_v1", reserved_seconds=60)
         result, stage_hash = self.write(result.name, native)
         op = dict(request_id=REQUEST, operation_id=native["operation_id"], kind="model", operation_key="research",
                   result_file=stage_hash, input_hash=digest, elapsed_seconds=1, reserved_seconds=60,
@@ -221,6 +223,13 @@ class ResearchHandoffPreflightTests(unittest.TestCase):
             self.verify(self.snapshot, for_editor=True, with_receipt=False)
         with self.assertRaisesRegex(BriefError, "findings source inventory differs"):
             self.verify(self.snapshot, for_editor=True, exact_inventory=False)
+        self.assertEqual(self.verify(self.snapshot, for_editor=True, legacy_result=True)["preflight"], "snapshot")
+
+    def test_editor_preflight_binds_discovery_to_the_actual_request(self):
+        query = self.snapshot["discovery"]["queries"][0]
+        query["query"] = "A different search intent"
+        with self.assertRaisesRegex(BriefError, "actual request parameters"):
+            self.verify(self.snapshot, for_editor=True)
 
     def test_successful_retry_does_not_replace_the_queried_failed_attempt(self):
         query = self.snapshot["discovery"]["queries"][0]

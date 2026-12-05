@@ -9,7 +9,7 @@ from jsonschema import Draft202012Validator
 
 from .contracts import RESOURCE_ROOT, validate, validate_schema
 from .coverage import source_matches
-from .discovery import CHECKS, CONTRACT, executed_source_status
+from .discovery import CHECKS, CONTRACT, executed_source_status, validate_search_request
 from .research_audit import (
     MAX_PACKAGE_BYTES, _independent_grants, _json, _not_dispatched_observed,
     _require, _require_coverage_failure, _retained_timing_subtotal, _timestamp_not_before, _timing_status_records, _validate_attempt_aggregate,
@@ -309,7 +309,8 @@ def _verified_research_timing(document, stage_input, snapshot, stage_result, res
     plan = stage_input.get("plan_sha256")
     inputs = stage_input.get("inputs_sha256")
     _require(head is not None and all(isinstance(v, str) and SHA.fullmatch(v) for v in (plan, inputs))
-             and head[:2] == (plan, inputs) and stage_result.get("grant_transport") == "t4_direct_control_v1",
+             and head[:2] == (plan, inputs)
+             and ("grant_transport" not in stage_result or stage_result["grant_transport"] == "t4_direct_control_v1"),
              "Retained timing does not match the frozen direct research plan and inputs")
     grants = _independent_grants(grant_receipts, root, request)
     frozen = stage_input.get("source_cancellations", [])
@@ -353,10 +354,14 @@ def _verified_research_timing(document, stage_input, snapshot, stage_result, res
     if for_editor:
         operation = stage_result["operation_id"]
         settled = records.get(operation, ({}, None))[0]
+        reserved = settled.get("reserved_seconds")
         _require(settled.get("kind") == "model" and settled.get("operation_key") == "research"
                  and settled.get("result_file") == result_hash and settled.get("input_hash") == stage_result["input_sha256"]
-                 and settled.get("elapsed_seconds") == stage_result["elapsed_seconds"]
-                 and settled.get("reserved_seconds") == stage_result.get("reserved_seconds"),
+                 and valid_source_duration(settled.get("elapsed_seconds"))
+                 and settled["elapsed_seconds"] == stage_result["elapsed_seconds"]
+                 and valid_source_duration(reserved) and reserved > 0 and settled["elapsed_seconds"] <= reserved
+                 and ("reserved_seconds" not in stage_result
+                      or valid_source_duration(stage_result["reserved_seconds"]) and stage_result["reserved_seconds"] == reserved),
                  "Retained timing requires the original settled Research result")
         cancellations.add(operation)
     _require(cancellations == set(records) and used_grants == set(grants), "Unused retained timing proof")
@@ -453,6 +458,7 @@ def _preflight_research(input_path, payload, result, findings, for_editor, sourc
         _require(source and identity not in used_attempts
                  and 1 <= query["attempt"] <= len(source["attempt_records"]),
                  "Discovery query has no distinct retained attempt")
+        validate_search_request(query, source["url"], _require)
         used_attempts.add(identity)
         status = source["attempt_records"][query["attempt"] - 1]["status"]
         fingerprint = query["response_sha256"]

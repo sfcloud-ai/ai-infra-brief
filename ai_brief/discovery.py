@@ -90,9 +90,9 @@ def repository(url):
             and all(x not in {".", ".."} for x in p.path[1:].split("/")))
 
 
-def search_results(query, source, text, require):
-    """解析真实 GET 响应；不把 HTML、错误 JSON 或偶然链接当作结果。"""
-    p = urlsplit(source["url"])
+def validate_search_request(query, url, require):
+    """把发现声明绑定到实际请求的提供方、查询、页码和上限。"""
+    p = urlsplit(url)
     params = parse_qs(p.query)
     require(params.get("q") == [query["query"]], "Discovery query must match the actual request parameters")
     if query["provider"] == "github_search":
@@ -104,6 +104,11 @@ def search_results(query, source, text, require):
                 and params.get("count") == [str(query["result_limit"])] and query["page"] == 1
                 and re.search(r'(?:^|\s)site:github\.com(?:\s|$)', query["query"].casefold()),
                 "Bounded web search requires the actual Bing RSS endpoint")
+
+
+def search_results(query, source, text, require):
+    """解析真实 GET 响应；不把 HTML、错误 JSON 或偶然链接当作结果。"""
+    validate_search_request(query, source["url"], require)
     if source["status"] != "ok":
         require(not query["results"], "Failed discovery cannot claim assessed results")
         return False

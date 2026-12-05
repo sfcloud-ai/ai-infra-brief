@@ -7,9 +7,13 @@ from hashlib import sha256
 import json
 
 
+class EditorPublicationError(ValueError):
+    """允许回显封存器定义的诊断，不回显底层异常中的私有值。"""
+
+
 def _require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise EditorPublicationError(message)
 
 
 def _digest(data):
@@ -108,7 +112,10 @@ def audit_editor_publication(read, result_sha, draft, report_date, request_id, p
              "Editor publication signoff identity differs")
     times = (stage.get("started_at"), signoff.get("signed_at"), stage.get("finished_at"))
     _require(all(isinstance(value, str) for value in times), "Editor publication review timestamps required")
-    started, approved, finished = map(datetime.fromisoformat, times)
+    try:
+        started, approved, finished = map(datetime.fromisoformat, times)
+    except ValueError:
+        raise EditorPublicationError("Editor publication review timestamps must be valid ISO-8601") from None
     _require(all(t.tzinfo is not None for t in (started, approved, finished)) and started <= approved <= finished,
              "Editor approval must be inside the settled Editor interval")
     grant = signoff["editor_grant"]
@@ -290,6 +297,7 @@ def seal_editor_archive(grant, review_request, signoff, bundle, draft, files, st
 
 
 def _validate_publication_bundle(bundle, draft, files, report_date, request_id):
+    _require(0 < len(bundle) <= 8 * 1024 * 1024, "publication bundle exceeds Reports input limit")
     package = json.loads(bundle)
     _require(isinstance(package, dict) and package.get("schema_version") == "1.0" and package.get("request_id") == request_id
              and package.get("repository") == "sfcloud-ai/ai-infra-reports"
@@ -309,6 +317,10 @@ def _validate_publication_bundle(bundle, draft, files, report_date, request_id):
         content = b64decode(item["base64"], validate=True)
         _require(content and b64encode(content).decode("ascii") == item["base64"]
                  and _digest(content)[0] == item["sha256"], "publication bundle member bytes differ")
+        if match[2].startswith("articles/"):
+            _require(len(content) <= 256 * 1024, "publication article exceeds Reports input limit")
+        if match[2] == "report.json":
+            _require(len(content) < 128 * 1024, "publication report metadata exceeds Reports input limit")
         member_bytes += len(content)
         _require(member_bytes <= 6 * 1024 * 1024, "decoded publication bundle exceeds size limit")
         members[path] = _digest(content)
@@ -327,6 +339,7 @@ def _validate_publication_bundle(bundle, draft, files, report_date, request_id):
              and any(item["path"] == report["poster"] for item in images)
              and expected == {path: value[0] for path, value in members.items() if path != prefix + "report.json"},
              "publication bundle does not match the article and image declarations")
+    _require(members[prefix + report["poster"]][1] <= 2_000_000, "publication poster exceeds Reports input limit")
 
 
 def main(argv=None):

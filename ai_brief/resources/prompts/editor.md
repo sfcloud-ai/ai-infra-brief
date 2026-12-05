@@ -9,6 +9,12 @@
 
 当原直连 grant 明示 `direct_grant.editor_clock_version=1` 时，用可保持 stdin 打开的执行会话启动原 `editor-claim` 命令。收到含 T4 起点提交回执的 `editor_dispatch_consumed` 才开始编辑，并从原授权把 `editor_clock_version=1` 写入封存授权上下文。独立签核完成后，向同一尚存会话输入一行 `finish`，等待 T4 已提交终点。用 `client ALIAS editor-clock-recover REQUEST OPERATION_ID ABSOLUTE_STAGE_START ABSOLUTE_STAGE_FINISH` 从原 T4 读回两份原字节，再封存和结算。读回只提供证据。若原会话退出、丢失回应或工作目录遗失，先读回原记录；只有起点时保留原操作待对账，不补采终点、不重新领取。没有该版本标记的授权沿用原计时流程。
 
+在请求最终事实签核和提交结束计时之前，进入当期冻结 SHA 的 Reports 工作区，用原生发布入口只读检查确切报告包。失败时在同一开放操作内修整，重跑后按输出的包 SHA 取得匹配签核。任何字节改动都重做检查和签核。
+
+```sh
+node --input-type=module -e 'import {readFile} from "node:fs/promises"; import {decodeBundle,requireReportEventKeyIntake} from "./scripts/report-handoff.mjs"; const bundle=await decodeBundle(await readFile(process.argv[1]),{forPublication:true}); requireReportEventKeyIntake(bundle.report); console.log(bundle.hash)' -- ABSOLUTE_BUNDLE
+```
+
 ## 六主题整期交付
 
 整期首发按 event_key 在研究交接清单中查找所属的 article_id，并从原研究结果核对来源。引擎正文在同一文件内按 vLLM、SGLang、DeepInfer 分节，每节引用实际来源，或交代已完成的检索及其结果、已知缺口。其他专题已经收录的事件可在此解释引擎影响，索引沿用原事件。

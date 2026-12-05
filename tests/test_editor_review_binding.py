@@ -158,9 +158,10 @@ class EditorReviewBindingTests(unittest.TestCase):
                     independent_fact_check=meta(signoff), finished_at="2026-12-04T07:13:00+08:00",
                     elapsed_seconds=780, reserved_seconds=900)
 
-        def evaluate(candidate, **changes):
-            stage = encode(base | {"bundle_sha256": meta(candidate)["sha256"]} | changes)
-            evidence = {f"stage_artifacts/{meta(raw)['sha256']}.json": raw for raw in [stage, request, signoff, candidate]}
+        def evaluate(candidate, signed=signoff, **changes):
+            stage = encode(base | {"bundle_sha256": meta(candidate)["sha256"],
+                                   "independent_fact_check": meta(signed)} | changes)
+            evidence = {f"stage_artifacts/{meta(raw)['sha256']}.json": raw for raw in [stage, request, signed, candidate]}
             return audit_editor_publication(lambda path, _limit: evidence[path], meta(stage)["sha256"],
                                             self.draft, date, self.grant["request_id"], prompt,
                                             dict(elapsed_seconds=780, reserved_seconds=900, input_sha256=self.grant["input_sha256"]))
@@ -172,6 +173,10 @@ class EditorReviewBindingTests(unittest.TestCase):
             evaluate(bundle, finished_at=None)
         with self.assertRaisesRegex(ValueError, "timing or input differs"):
             evaluate(bundle, elapsed_seconds=1)
+        malformed = "private-timestamp-value"
+        with self.assertRaisesRegex(ValueError, "timestamps must be valid ISO-8601") as error:
+            evaluate(bundle, signed=encode(json.loads(signoff) | {"signed_at": malformed}))
+        self.assertNotIn(malformed, str(error.exception))
         for path in (prefix + "articles/topic-0.md", prefix + "assets/overview.png"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "does not match final bundle"):
                 evaluate(package(files | {path: b"unapproved bytes"}))
@@ -234,6 +239,16 @@ class PublicationBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             self.check({}, bundle=encode({"schema_version": "1.0", "request_id": "morning-20261204-r1",
                                           "repository": "sfcloud-ai/ai-infra-reports", "files": [{}]}))
+
+    def test_signed_article_must_fit_reports_intake_limit(self):
+        body = b"x" * (256 * 1024 + 1)
+        prefix = "reports/2026-12-04/"
+        draft = encode({"articles": [{"id": "gpu", "sha256": meta(body)["sha256"]}],
+                        "images": [{"path": "assets/overview.png", "sha256": meta(b"poster")["sha256"]}],
+                        "poster": "assets/overview.png"})
+        with self.assertRaisesRegex(ValueError, "article exceeds Reports input limit"):
+            self.check({prefix+"report.json": draft, prefix+"articles/gpu.md": body,
+                        prefix+"assets/overview.png": b"poster"}, draft=draft)
 
 
 if __name__ == "__main__":
