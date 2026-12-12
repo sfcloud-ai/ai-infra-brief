@@ -136,6 +136,8 @@ class EditorReviewBindingTests(unittest.TestCase):
         files = {prefix + f"articles/topic-{index}.md": b"verified page" for index in range(6)}
         files[prefix + "assets/overview.png"] = b"verified poster"
         self.draft = encode({"articles": [{"id": f"topic-{index}", "sha256": meta(b"verified page")["sha256"]} for index in range(6)],
+                             "entries": [{"event_key": "status", "article_id": "topic-0",
+                                          "source_urls": ["https://example.org/topic", "https://example.org/other"]}],
                              "images": [{"path": "assets/overview.png", "sha256": meta(b"verified poster")["sha256"]}],
                              "poster": "assets/overview.png"})
         files[prefix + "report.json"] = self.draft
@@ -180,6 +182,42 @@ class EditorReviewBindingTests(unittest.TestCase):
         for path in (prefix + "articles/topic-0.md", prefix + "assets/overview.png"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "does not match final bundle"):
                 evaluate(package(files | {path: b"unapproved bytes"}))
+
+        change = b"verified same-topic status"
+        revised = json.loads(self.draft)
+        revised["entries"][0]["source_urls"].pop()
+        revised["articles"][0]["sha256"] = meta(change)["sha256"]
+        revised_draft = encode(revised)
+        revised_files = files | {prefix + "report.json": revised_draft, prefix + "articles/topic-0.md": change}
+        settled = encode(base | {"bundle_sha256": meta(bundle)["sha256"]})
+        result_sha = meta(settled)["sha256"]
+
+        def correction(new_bundle, *, reviewer=self.request["independent_role"], status_keys=("status",),
+                       signed_at="2026-12-04T07:14:00+08:00"):
+            approval = encode({"type": "editor_status_correction_v1", "request_id": self.grant["request_id"],
+                               "result_sha256": result_sha, "original_bundle_sha256": meta(bundle)["sha256"],
+                               "bundle_sha256": meta(new_bundle)["sha256"], "draft_sha256": meta(revised_draft)["sha256"],
+                               "event_key": "status", "decision": "facts_approved", "reviewer": reviewer,
+                               "signed_at": signed_at})
+            evidence = {f"stage_artifacts/{meta(raw)['sha256']}.json": raw
+                        for raw in [settled, request, signoff, bundle, self.draft, approval, new_bundle]}
+            return audit_editor_publication(lambda path, _limit: evidence[path], result_sha,
+                                            revised_draft, date, self.grant["request_id"], prompt,
+                                            dict(elapsed_seconds=780, reserved_seconds=900,
+                                                 input_sha256=self.grant["input_sha256"]),
+                                            correction_sha=meta(approval)["sha256"], status_keys=status_keys)
+
+        revised_bundle = package(revised_files)
+        self.assertEqual(correction(revised_bundle)["bundle_sha256"], meta(revised_bundle)["sha256"])
+        with self.assertRaisesRegex(ValueError, "audited status entry"):
+            correction(revised_bundle, status_keys=())
+        with self.assertRaisesRegex(ValueError, "approval differs"):
+            correction(revised_bundle, reviewer="wrong")
+        for invalid_stamp in ("2026-12-04T07:14+08:00", "2026-12-04T07:14:00+08:99"):
+            with self.assertRaisesRegex(ValueError, "timestamp with seconds"):
+                correction(revised_bundle, signed_at=invalid_stamp)
+        with self.assertRaisesRegex(ValueError, "article and image declarations"):
+            correction(package(revised_files | {prefix + "assets/overview.png": b"different poster"}))
 
     def test_stale_signoff_cannot_follow_new_draft_or_poster(self):
         with self.assertRaisesRegex(ValueError, "does not match final draft"):
