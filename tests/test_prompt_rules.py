@@ -18,13 +18,16 @@ class PromptRuleTests(unittest.TestCase):
     def test_complete_editions_keep_fixed_topics_and_resume_from_prior_work(self):
         ids = ("model-serving-gpu", "hardware-status", "model-architecture-status",
                "embodied-training", "small-model-status", "inference-engines")
-        for name in ("research", "editor", "sources", "audit", "delivery"):
+        audit = (PROMPTS / "audit.md").read_text(encoding="utf-8")
+        topics = re.findall(r"^\| [^|]+ \| ((?!article-id\b)[a-z]+(?:-[a-z]+)+) \|", audit, re.MULTILINE)
+        self.assertEqual(tuple(topics), ids)
+        for rule in ("下一小时的 :20", "不生成占位 URL", "原 report_date", "必须续读正文", "首次群发前由审计核对整期",
+                     "最新用户授权", "唯一负责人", "下一动作", "候选 SHA", "已有匹配回执则接下一步"):
+            self.assertIn(rule, audit)
+        for name in ("research", "editor", "sources", "delivery"):
             text = (PROMPTS / f"{name}.md").read_text(encoding="utf-8")
-            for article_id in ids:
-                self.assertIn(article_id, text)
-            for rule in ("下一小时的 :20", "不生成占位 URL", "原 report_date", "必须续读正文", "首次群发前由审计核对整期",
-                         "最新用户授权", "唯一负责人", "下一动作", "候选 SHA", "已有匹配回执则接下一步"):
-                self.assertIn(rule, text)
+            self.assertIn("同一请求冻结的[整期合同 audit.md](audit.md#六主题整期交付)", text)
+            self.assertNotIn("| 主题标题格式 | article-id | 必查内容 |", text)
         delivery = (PROMPTS / "delivery.md").read_text(encoding="utf-8")
         self.assertIn("六个已核验的文章 URL", delivery)
         self.assertIn("相同页及内容哈希已送达则跳过", delivery)
