@@ -76,7 +76,8 @@ def _validate_signed_members(request, signoff, review_request_bytes, bundle, dra
              "fact approval does not match final publication files")
 
 
-def audit_editor_publication(read, result_sha, draft, report_date, request_id, prompt_commit, attempt):
+def audit_editor_publication(read, result_sha, draft, report_date, request_id, prompt_commit, attempt, *,
+                             correction_sha=None, status_keys=()):
     """从已结算的编辑阶段原件重验发布字节。"""
     def artifact(digest):
         _require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest),
@@ -93,6 +94,9 @@ def audit_editor_publication(read, result_sha, draft, report_date, request_id, p
     _require(stage.get("stage") == "editor" and stage.get("request_id") == request_id
              and stage.get("stage_status") in ("success", "ok") and stage.get("dispatch_started") is True,
              "A settled Editor output is required")
+    final_draft = draft
+    if correction_sha is not None:
+        draft = artifact(stage["draft_sha256"])
     draft_sha = _digest(draft)[0]
     _require(draft_sha == stage.get("draft_sha256") == stage.get("output_sha256"),
              "Audited draft differs from the settled Editor draft")
@@ -126,7 +130,63 @@ def audit_editor_publication(read, result_sha, draft, report_date, request_id, p
     files = {item["path"]: b64decode(item["base64"], validate=True) for item in package["files"]}
     _validate_signed_members(request, signoff, request_bytes, bundle, draft, files)
     _validate_publication_bundle(bundle, draft, files, report_date, request_id)
-    return {"result_sha256": result_sha, "bundle_sha256": bundle_sha, "signoff_sha256": signoff_sha}
+    proof = {"result_sha256": result_sha, "bundle_sha256": bundle_sha, "signoff_sha256": signoff_sha}
+    if correction_sha is None:
+        return proof
+    correction = json.loads(artifact(correction_sha))
+    final_bundle = artifact(correction["bundle_sha256"])
+    _require(correction["event_key"] in status_keys, "Only an audited status entry may be corrected")
+    _validate_status_correction(correction, proof, request, finished, package, draft, final_bundle, final_draft,
+                                report_date)
+    return {**proof, "bundle_sha256": correction["bundle_sha256"], "correction_sha256": correction_sha}
+
+
+def _validate_status_correction(approval, original_proof, request, finished, original_bundle, original_draft,
+                                final_bytes, final_draft, report_date):
+    stamp = approval["signed_at"]
+    _require(isinstance(stamp, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", stamp),
+        "Status correction approval requires a timestamp with seconds and timezone")
+    signed_at = datetime.fromisoformat(stamp.replace("t", "T"))
+    _require(set(approval) == {"type", "request_id", "result_sha256", "original_bundle_sha256", "bundle_sha256",
+                               "draft_sha256", "event_key", "decision", "reviewer", "signed_at"}
+             and approval["type"] == "editor_status_correction_v1"
+             and approval["decision"] == "facts_approved"
+             and approval["request_id"] == request["request_id"]
+             and approval["reviewer"] == request["independent_role"]
+             and approval["result_sha256"] == original_proof["result_sha256"]
+             and approval["original_bundle_sha256"] == original_proof["bundle_sha256"]
+             and approval["bundle_sha256"] == _digest(final_bytes)[0]
+             and approval["draft_sha256"] == _digest(final_draft)[0]
+             and signed_at.tzinfo is not None and signed_at >= finished,
+             "Independent status correction approval differs")
+    final_bundle = json.loads(final_bytes)
+    files = {item["path"]: b64decode(item["base64"], validate=True) for item in final_bundle["files"]}
+    _validate_publication_bundle(final_bytes, final_draft, files, report_date, request["request_id"])
+
+    before = json.loads(original_draft)
+    after = json.loads(final_draft)
+    entry, = [e for e in before["entries"] if e["event_key"] == approval["event_key"]]
+    final_entry, = [e for e in after["entries"] if e["event_key"] == approval["event_key"]]
+    article, = [a for a in before["articles"] if a["id"] == entry["article_id"]]
+    retained = final_entry["source_urls"]
+    urls = entry["source_urls"]
+    _require(isinstance(retained, list) and 0 < len(retained) < len(urls)
+             and retained == [url for url in urls if url in retained],
+             "Status correction must only remove citations")
+    report_path, = [path for path in files if path.endswith("/report.json")]
+    article_path = report_path.removesuffix("report.json") + f"articles/{article['id']}.md"
+    article["sha256"] = _digest(files[article_path])[0]
+    entry["source_urls"] = retained
+    _require(json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True),
+             "Status correction changed unrelated report metadata")
+    old_files = {item["path"]: item for item in original_bundle["files"]}
+    new_files = {item["path"]: item for item in final_bundle["files"]}
+    _require({k: v for k, v in original_bundle.items() if k != "files"}
+             == {k: v for k, v in final_bundle.items() if k != "files"}
+             and old_files.keys() == new_files.keys()
+             and {path for path in files if old_files[path] != new_files[path]} == {report_path, article_path},
+             "Status correction changed unrelated publication files")
 
 
 def _validate_operation_clock(grant, start_record, result, started, finished, elapsed):

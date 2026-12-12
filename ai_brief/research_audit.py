@@ -438,13 +438,13 @@ def _url(value):
 
 
 def validate_audit(directory, *, edition_migration=None, grant_receipts=(), expected_audit_prompt_sha256=None,
-                   historical_unpinned=False, retained_timing_status=()):
+                   historical_unpinned=False, retained_timing_status=(), editor_correction_sha256=None):
     """验证文件绑定及审计一致性；所有文件错误均隐去私有路径。"""
     _require(expected_audit_prompt_sha256 is None or not historical_unpinned,
              "Pass an independent frozen audit prompt fingerprint, or explicitly select historical verification")
     try:
         return _validate_audit(directory, edition_migration, grant_receipts, expected_audit_prompt_sha256,
-                               retained_timing_status=retained_timing_status)
+                               retained_timing_status=retained_timing_status, editor_correction_sha256=editor_correction_sha256)
     except (OSError, RuntimeError) as exc:
         raise BriefError("Cannot read private audit package") from exc
 
@@ -478,7 +478,7 @@ class _SourceTexts:
 
 
 def _validate_audit(directory, edition_migration=None, grant_receipts=(), expected_audit_prompt_sha256=None,
-                    retained_timing_status=()):
+                    retained_timing_status=(), editor_correction_sha256=None):
     """只读检查；通过不等于证实事实或允许公开私有材料。"""
     root = Path(directory).resolve(strict=True)
     total = 0
@@ -1492,6 +1492,8 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
             "readiness": "blocked" if blockers else ("partial" if coverage_gaps else ("ready" if selected_count else "zero_items")),
             "blockers": sorted(set(blockers)), "candidate_count": len(by_event), "selected_count": selected_count,
             "status_entry_count": len(status_entries), "delivery_allowed": False}
+    _require(editor_correction_sha256 is None or (direct_transport and current_revision == 1),
+             "Status correction requires a direct first edition")
     if direct_transport and not blockers and current_revision == 1:
         from .editor_review_binding import EditorPublicationError, audit_editor_publication
 
@@ -1504,7 +1506,8 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
         try:
             result["editor_publication"] = audit_editor_publication(
                 read, attempts[-1]["result_sha256"], draft_bytes, metadata["date"], request,
-                metadata["inputs"]["prompt_commit"], attempts[-1])
+                metadata["inputs"]["prompt_commit"], attempts[-1],
+                correction_sha=editor_correction_sha256, status_keys=status_entries)
         except EditorPublicationError as exc:
             raise BriefError(f"Invalid settled Editor publication evidence: {exc}") from None
         except (AttributeError, KeyError, TypeError, ValueError):

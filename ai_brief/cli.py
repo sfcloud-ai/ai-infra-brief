@@ -32,6 +32,7 @@ def main(argv=None):
     audit.add_argument("--retained-timing-status", type=Path, action="append", default=[],
                        help="Independent one-operation T4 status page for each direct cancellation, plus Research if needed for a measured subtotal")
     audit.add_argument("--expected-audit-prompt-sha256", help="Audit prompt digest from the independent frozen launch inputs")
+    audit.add_argument("--editor-correction-sha256", help="Digest of the independent approval for a first-edition status correction")
     audit.add_argument("--historical-unpinned", action="store_true", help="Explicitly verify a private historical Slack fixture")
     preflight = commands.add_parser("preflight-research", help="Validate frozen Research input and optional private stage output")
     preflight.add_argument("input", type=Path)
@@ -58,7 +59,8 @@ def main(argv=None):
             result = validate_audit(args.directory, edition_migration=args.edition_migration, grant_receipts=args.grant_receipt,
                                     expected_audit_prompt_sha256=args.expected_audit_prompt_sha256,
                                     retained_timing_status=args.retained_timing_status,
-                                    historical_unpinned=args.historical_unpinned)
+                                    historical_unpinned=args.historical_unpinned,
+                                    editor_correction_sha256=args.editor_correction_sha256)
         elif args.command == "preflight-research":
             result = preflight_research(args.input, payload=args.payload, result=args.result, findings=args.findings,
                                         for_editor=args.for_editor, source_artifacts=args.source_artifacts,
