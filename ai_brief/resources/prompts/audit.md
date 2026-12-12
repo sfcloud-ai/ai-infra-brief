@@ -15,6 +15,12 @@ Direct audit: read the expected audit.md SHA-256 from the original pinned launch
 
 编辑首次交来完整私稿时即可逐篇预审事实。对照原始来源核对每条技术断言的适用版本、条件、执行时机及例外，并核对文章卡片、摘要、图中文字和替代文本。把异议连同具体文件、原文位置和适用边界立即交还仍在工作的编辑。复核变更后的文件，为事实通过的整套文件记录摘要值。Audit 随后按已结算的编辑结果运行正式审计，Delivery 只核对审计回执。
 
+### 直连首发的编辑结算前诊断
+
+收到仍在原授权内的 Editor 草稿后，另建私有诊断副本。复用冻结的研究原件、实际覆盖、原预算及适用的原生 source 取消回执；从候选包解码 report.json，逐字节比对当前 draft.json。用其 SHA-256 设置 inputs.draft_sha256，只在 model_calls 列已结算的 Research。使用本合同的原 audit-research 命令、冻结 audit.md 摘要及适用的原生回执参数。保留 stdout，核对其中的 inputs.draft_sha256 与同一候选一致。
+
+结算前诊断预期退出 3，且唯一阻断为 model_stage_missing。原 Audit 先在不改稿的情况下排除诊断装包、冻结版本或回执读回错误，然后重跑同一稿。只有稿件自身问题才按具体页和证据退回原 Editor，由其只修问题部分并交回同一请求的新草稿。上游原证据未齐则如实报告阻断。对最终稿重跑诊断，并在独立事实核对后签核同一份完整候选。交付仍只采用 Editor 真实结算后的正式审计。结算后的稿件与原签核绑定。
+
 ## 当前跨仓发现合同（下一新期）
 
 Coverage-Contract: daily_required_v2
