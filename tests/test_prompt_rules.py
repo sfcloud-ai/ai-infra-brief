@@ -21,7 +21,8 @@ class PromptRuleTests(unittest.TestCase):
         audit = (PROMPTS / "audit.md").read_text(encoding="utf-8")
         topics = re.findall(r"^\| [^|]+ \| ((?!article-id\b)[a-z]+(?:-[a-z]+)+) \|", audit, re.MULTILINE)
         self.assertEqual(tuple(topics), ids)
-        for rule in ("下一小时的 :20", "不生成占位 URL", "原 report_date", "必须续读正文", "首次群发前由审计核对整期",
+        self.assertNotRegex(audit, r"小时[^\n。]*:20")
+        for rule in ("从已有检查点立即续做", "不截断在途工作", "按服务返回的重试时间", "不生成占位 URL", "原 report_date", "必须续读正文", "首次群发前由审计核对整期",
                      "最新用户授权", "唯一负责人", "下一动作", "候选 SHA", "已有匹配回执则接下一步"):
             self.assertIn(rule, audit)
         for name in ("research", "editor", "sources", "delivery"):
