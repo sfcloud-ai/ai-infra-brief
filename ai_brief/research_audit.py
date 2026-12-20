@@ -342,7 +342,56 @@ def _retained_timing_subtotal(record, records, authenticated_cancellations):
     return proofs
 
 
-def _settled_research(call, read):
+def _status_by_page(findings, snapshot, metadata, sources, page_checks):
+    """仅从已结算的唯一专题及其成功读取中还原状态来源。"""
+    rows = findings["page_status_sources"]
+    pages = findings.get("six_articles")
+    _require(rows and rows == snapshot.get("status_entries") == metadata["status_entries"]
+             and isinstance(pages, dict) and set(pages) == set(PAGE_CHECKS)
+             and all(isinstance(page, dict) for page in pages.values()),
+             "Invalid settled page status rows")
+    mapped, event_pages = {}, {}
+    for row in rows:
+        ids = row["source_ids"]
+        matches = [page for page, item in pages.items() if item.get("source_ids") == ids]
+        _require(len(matches) == 1 and matches[0] not in mapped
+                 and pages[matches[0]].get("selected") == []
+                 and any(snapshot["checks"].get(check, {}).get("source_ids") == ids
+                         for check in page_checks[matches[0]])
+                 and all(ref in sources and community.executed_source_status(sources[ref]) == "ok"
+                         and sources[ref]["content_sha256"] for ref in ids),
+                 "Status sources must match one settled page and its successful reads")
+        event_pages[row["event_key"]] = matches[0]
+        mapped[matches[0]] = [dict(source_id=ref, url=sources[ref]["url"],
+                                   content_sha256=sources[ref]["content_sha256"]) for ref in ids]
+    return dict(findings, page_status_sources=mapped), event_pages
+
+
+def _include_undispatched(discovery, current, bound, authenticated, warnings):
+    """用已核验的零派发回执和同一查询的成功重试核对缺失的首笔记录。"""
+    queries = discovery["queries"]
+    indexed = {(q["source_id"], q["attempt"]): q for q in current["queries"]}
+    original = {(q["source_id"], q["attempt"]) for q in queries}
+    restored = []
+    for retry in queries:
+        ref = retry["source_id"]
+        attempts = bound.get(ref, {}).get("attempt_records", [])
+        if (retry["attempt"] == 2 and (ref, 1) not in original and len(attempts) == 2
+                and attempts[0]["status"] == "not_dispatched" and attempts[1]["status"] == "ok"
+                and attempts[0]["operation_id"] in authenticated):
+            first = indexed.get((ref, 1))
+            _require(first and first == dict(retry, id=first["id"], attempt=1, results=[],
+                                             truncated=True, response_sha256=None),
+                     "Missing discovery cancellation must match its settled retry")
+            restored.append(first)
+            warnings.append({"code": "settled_cancellation_reconciled", "path": f"discovery.queries[{len(restored) - 1}]"})
+        restored.append(retry)
+    if len(restored) != len(queries):
+        _require(current == dict(discovery, queries=restored), "Changed settled discovery during reconciliation")
+    return dict(discovery, queries=restored)
+
+
+def _settled_research(call, read, *, allow_status_rows=False):
     """读取同一次结算中的专题交接及覆盖快照，各自校验原件摘要。"""
     if not call or call["status"] not in {"ok", "partial"} or not call.get("attempt_records"):
         return {}, {}, None
@@ -388,11 +437,54 @@ def _settled_research(call, read):
     findings = document
     if isinstance(findings, dict):
         findings = findings.get("findings", findings)
-    _require(isinstance(findings, dict) and isinstance(findings.get("candidate_bindings_and_decisions", []), list)
-             and isinstance(findings.get("page_status_sources", {}), dict)
-             and all(page in PAGE_CHECKS and isinstance(items, list) for page, items in findings.get("page_status_sources", {}).items()),
+    _require(isinstance(findings, dict) and isinstance(findings.get("candidate_bindings_and_decisions", []), list),
+             "Invalid research topic handoff")
+    pages = findings.get("page_status_sources", {})
+    _require((allow_status_rows and isinstance(pages, list) and "checks" in snapshot)
+             or (isinstance(pages, dict) and all(page in PAGE_CHECKS and isinstance(items, list)
+                                                 for page, items in pages.items())),
              "Invalid research topic handoff")
     return findings, snapshot, snapshot_sha or matches[0]
+
+
+def _pull_merge_source(candidate, decision, handoff, bound, texts):
+    """GitHub 文件记录提供补丁，对应的合并请求记录提供合入时间。"""
+    assignments = [row for row in handoff.get("candidate_bindings_and_decisions", [])
+                   if isinstance(row, dict) and row.get("event_key") == candidate["event_key"]]
+    if len(assignments) != 1:
+        return None
+    row = assignments[0]
+    primary, listing = row.get("primary_source_id"), row.get("body_source")
+    if primary not in decision["source_ids"] or listing not in decision["source_ids"]:
+        return None
+    files, pulls = bound.get(primary), bound.get(listing)
+    if not all(s and community.executed_source_status(s) == "ok" and s["content_sha256"] for s in (files, pulls)):
+        return None
+    match = re.fullmatch(r"https://api\.github\.com/repos/([A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*)/pulls/([1-9][0-9]*)/files(?:\?[^#]+)?",
+                         files["url"])
+    if not match or files["published_at"] is not None or files["url"] != candidate["source_url"]:
+        return None
+    repo, number = match.groups()
+    api = f"https://api.github.com/repos/{repo}/pulls"
+    if (pulls["url"].partition("?")[0] != api or files["retrieved_at"] != candidate["retrieved_at"]
+            or row.get("url") != files["url"] or row.get("content_sha256") != files["content_sha256"]):
+        return None
+    if not all(isinstance(row.get(k), str) and re.fullmatch(r"[0-9a-f]{40}", row[k]) for k in ("head", "merge")):
+        return None
+    records = _json(texts.get(listing), "pull listing")
+    index = row.get("row_index")
+    if not isinstance(records, list) or type(index) is not int or not 0 <= index < len(records):
+        return None
+    pull = records[index]
+    if (isinstance(pull, dict) and pull.get("url") == f"{api}/{number}" and pull.get("number") == int(number)
+            and pull.get("html_url") == row.get("pr_url") == f"https://github.com/{repo}/pull/{number}"
+            and pull.get("merged_at") == row.get("merged_at") == candidate["published_at"]
+            and isinstance(pull.get("head"), dict) and pull["head"].get("sha") == row.get("head")
+            and pull.get("merge_commit_sha") == row.get("merge")
+            and all(s["retrieved_at"] and _time(candidate["published_at"]) <= _time(s["retrieved_at"])
+                    for s in (files, pulls))):
+        return files
+    return None
 
 
 def _assigned_primary_matches(assignment, findings, url, reads, settled_sources):
@@ -1189,9 +1281,11 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
 
     first_edition = previous_report is None and require_complete_first
     timing_provenance = None
+    status_pages = {}
     if first_edition:
         research = calls.get("research")
-        handoff, snapshot, snapshot_sha = _settled_research(research, read)
+        handoff, snapshot, snapshot_sha = _settled_research(
+            research, read, allow_status_rows=direct_transport and discovery_contract and not prior_checks)
         if timing_subtotals:
             originals = snapshot.get("sources")
             _require(snapshot_sha is not None and isinstance(originals, list) and research["attempt_records"],
@@ -1274,7 +1368,13 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                     relative = f"evidence/{ref if fingerprint == current['content_sha256'] else fingerprint}.txt"
                     retained_source_text.register(original, relative, original=True)
                 bound[ref] = retained_sources[ref] = original
+            if isinstance(handoff.get("page_status_sources"), list):
+                handoff, status_pages = _status_by_page(handoff, snapshot, metadata, bound, page_checks)
+                warnings.append({"code": "settled_status_rows_reconciled", "path": "status_entries"})
             if discovery_contract:
+                if used_cancellation_status:
+                    validation["discovery"] = settled_discovery = _include_undispatched(
+                        discovery, metadata["discovery"], bound, used_cancellation_status, warnings)
                 community.validate_discovery(validation, bound, retained_source_text, candidates, history,
                                              _require, _time, discovery_read, previous_metadata)
 
@@ -1299,6 +1399,11 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                     and s["published_at"] is not None
                     and _time(s["published_at"]) == _time(candidate["published_at"])
                     and _time(s["retrieved_at"]) == _time(candidate["retrieved_at"])]
+        if not matching and first_edition and direct_transport and discovery_contract and not prior_checks:
+            files = _pull_merge_source(candidate, decision, handoff, bound, retained_source_text)
+            if files:
+                matching = [(files, retained_source_text)]
+                warnings.append({"code": "publication_from_pull_record", "path": f"decisions[{len(decisions) - 1}]"})
         _require(bool(matching), "Candidate needs matching publication, retrieval and source evidence")
         candidate_reads[key] = {(s["id"], s["content_sha256"]) for s, texts in matching
                                 if candidate["evidence"] in texts.get(s["id"])}
@@ -1438,6 +1543,7 @@ def _validate_audit(directory, edition_migration=None, grant_receipts=(), expect
                      "Draft sources differ from retained candidate evidence")
             if first_edition:
                 page = entry.get("article_id")
+                _require(key not in status_pages or page == status_pages[key], "Status event differs from settled page")
                 if not isinstance(page, str) or page not in topic_reads:
                     supported_entries = False
                 else:
